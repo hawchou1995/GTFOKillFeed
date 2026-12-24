@@ -16,12 +16,13 @@ DOC = os.path.join(REPO, "docs", "FEATURE-SWITCHES.md")
 BEGIN = "<!-- BEGIN:generated-keys -->"
 END = "<!-- END:generated-keys -->"
 
-LITERAL = re.compile(r'Bind\("([A-Za-z]+)", "([A-Za-z0-9_]+)",\s*(?:defaultValue:\s*)?([^,]+),', re.S)
+LITERAL = re.compile(r'Bind\("([^"]+)", "([^"]+)",\s*(?:defaultValue:\s*)?([^,]+),', re.S)
 CONSTANT = re.compile(r'Bind\("([A-Za-z]+)", SoundConfigPlan\.([A-Za-z0-9_]+),\s*([^,]+),', re.S)
 DEFAULT_ALIASES = {
     "KillViewPolicy.DefaultCardEnabled": "true",
     "KillViewPolicy.DefaultHeadEnabled": "false",
     "KillViewPolicy.DefaultOpacity": "0.5f",
+    "KillGlobalSettings.LegacyEnabled": "沿用旧版 General/Enabled 的值",
 }
 
 SOUND_KEYS = {

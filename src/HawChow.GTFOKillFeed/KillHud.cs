@@ -11,11 +11,25 @@ public sealed class KillHud : MonoBehaviour
     internal static readonly Color HeavyTone = new(0.73f, 0.16f, 0.16f);
     private Texture2D _normalIcon, _weakIcon, _heavyIcon;
     private readonly IconTextureCache _icons = new();
-    private string _iconRoot, _normalPath, _weakPath, _heavyPath;
-    private GUIStyle _titleStyle, _detailStyle;
+    private string _normalPath, _weakPath, _heavyPath;
+    private GUIStyle _titleStyle, _detailStyle, _metricStyle, _pointsStyle;
+    private readonly System.Collections.Generic.List<(GUIStyle Style, string Text, float Width)> _widths = new();
+    private int _measureIndex;
+    private float _resolution;
+    private int _styleStep;
+    private VisibleKillCard[] _snapshot;
+    private VisibleKillCard[] _gearSnapshot;
+    private (int Hits, int Kills, int Streak, bool Estimated, bool Chinese) _scoreKey;
+    private string _summary, _points;
+    private readonly GUIContent _measure = new("");
+    private static readonly Color Gold = new(1f, 0.79f, 0.39f);
     private bool _visible = true, _iconsLogged;
+    private bool _masterActive = true;
     private int _warnings;
     private int _layoutLogs;
+    private readonly System.Collections.Generic.Dictionary<string, float> _gearProbeAt = new();
+    private readonly System.Collections.Generic.HashSet<string> _gearUnresolvedLogged = new();
+    private readonly System.Collections.Generic.HashSet<string> _gearResolvedLogged = new();
     internal static KillHud Instance;
     public KillHud(IntPtr pointer) : base(pointer) { }
     private void Update()
@@ -25,6 +39,21 @@ public sealed class KillHud : MonoBehaviour
             float now = Time.unscaledTime;
             EnemyNames.Tick(now);
             Plugin.TickConfigHotReload(now);
+            if (!Plugin.MasterEnabled)
+            {
+                if (_masterActive)
+                {
+                    _masterActive = false;
+                    KillTracker.Reset("master-disabled");
+                    EnemyBar.Reset();
+                }
+                return;
+            }
+            if (!_masterActive)
+            {
+                _masterActive = true;
+                KillTracker.ObserveState(GameStateManager.CurrentStateName);
+            }
             DamageNumbers.Tick(now); CorpseFeedback.Tick(now); TeammateMarks.Tick(now, _visible);
             TickCardIcons(now);
             KillIconHud.Tick(now);
@@ -45,54 +74,187 @@ public sealed class KillHud : MonoBehaviour
         Color previous = GUI.color;
         try
         {
-            EnsureStyles();
+            bool cardStyleWork = _styleStep < 4;
+            PrepareNextStyle();
+            if (!cardStyleWork) EnemyBar.PrepareNextStyle();
             VisibleIcons();
             DamageNumbers.Draw();
             EnemyBar.Draw();
             TeammateMarks.Draw();
             KillCounterHud.Draw(_normalIcon, _weakIcon, _heavyIcon);
-            // Presentation switch: Head (default) draws the BFV kill icons above the dead enemies; Card keeps
-            // the exact previous card layout. Both sit behind the same F7 / General/Enabled gate above.
-            // The card path is ALWAYS evaluated now (review F1): in Card mode the cards are the presentation,
-            // and in Head mode every card decides for itself whether its own kill got a head icon. A kill whose
-            // icon could not be created (no head point) or cannot be drawn (missing tier resource) therefore
-            // shows its card instead of ending up as sound only, and a kill whose icon IS on screen draws no
-            // card - the two can never appear for the same kill.
+            // Head icons and cards are independent. A client estimate never mints an icon.
             KillIconHud.Draw();
             DrawCards();
         }
         catch (Exception error) { Warn("draw", error.Message); }
         finally { GUI.color = previous; }
     }
-    // Review I6: the measured title must be the title that is actually drawn (the BOSS tier renders "HEAVY
-    // KILL"), otherwise a long title gets squeezed to the 8 px floor or clipped after the width was measured
-    // from a shorter string. One function feeds both.
     private static string CardTitle(KillCard card)
     {
-        bool weak = card.Kind == KillKind.Weakspot;
-        bool boss = card.Tier == KillTier.Boss;
-        return KillPolicy.IsChinese(Plugin.Language.Value)
-            ? (boss ? "重装击杀" : weak ? "弱点击杀" : "击杀确认")
-            : (boss ? "HEAVY KILL" : weak ? "WEAKPOINT KILL" : "KILL CONFIRMED");
+        bool zh = KillPolicy.IsChinese(Plugin.Language.Value);
+        if (card.Title.Text != null && card.Title.Chinese == zh) return card.Title.Text;
+        string verdict = card.Tier == KillTier.Boss ? (zh ? "重装击杀" : "HEAVY KILL")
+            : card.Kind == KillKind.Weakspot ? (zh ? "弱点击杀" : "WEAKPOINT") : (zh ? "击杀" : "KILL");
+        string enemy = GearCredit.Clean(FeedbackPolicy.CardDetail(card, false, false));
+        card.Title = (zh, (card.Estimated ? "~ " : "") + verdict + "   " + enemy);
+        return card.Title.Text;
     }
+
+    private static string GearLine(KillCard card) => card.Source.Name ?? string.Empty;
+
+    private static readonly Color GearTone = new(0.74f, 0.87f, 0.91f);
+
+    private static Color RunColor(uint? rgba)
+    {
+        if (!rgba.HasValue) return GearTone;
+        uint value = rgba.Value;
+        return new Color((value >> 24) / 255f, ((value >> 16) & 255u) / 255f,
+            ((value >> 8) & 255u) / 255f, (value & 255u) / 255f);
+    }
+
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+    private float GearWidth(KillCard card, string line, float scale)
+    {
+        float slot = GearIconPolicy.SlotWidth(scale);
+        var styled = card.Source.StyledName;
+        if (styled == null) return slot + (line.Length == 0 ? 0f : TextWidth(_detailStyle, line));
+        float width = slot;
+        foreach (var run in styled.Runs) width += TextWidth(_detailStyle, run.Text);
+        return width;
+    }
+
+    // A capturing local function here becomes a separate instance method with a ref display struct.
+    // ClassInjector inspects that generated signature even when DrawGear itself is hidden.
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+    private float PaintGearRun(Rect row, float cursor, float space, string value, Color color, float alpha, float scale)
+    {
+        if (space <= 0f || string.IsNullOrEmpty(value)) return 0f;
+        string fitted = Fit(_detailStyle, value, space);
+        float width = Mathf.Min(space, TextWidth(_detailStyle, fitted));
+        Label(new Rect(cursor, row.y, width, row.height), fitted, _detailStyle, color, alpha * color.a, scale);
+        return width;
+    }
+
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+    private void DrawGear(Rect rect, KillCard card, string line, float alpha, float scale)
+    {
+        float slotSize = GearIconPolicy.IconSize(scale);
+        var box = GearIconPolicy.Square(rect.x, rect.y + (rect.height - slotSize) * 0.5f, slotSize);
+        var slotRect = new Rect(box.X, box.Y, box.Width, box.Height);
+        Texture2D texture = card.Source.IconKey != null ? _icons.Texture(card.Source.IconKey) : null;
+        if (texture != null)
+        {
+            GUI.color = new Color(1f, 1f, 1f, alpha);
+            GUI.DrawTexture(slotRect, texture, ScaleMode.ScaleToFit, true);
+        }
+        else
+        {
+            // The same square placeholder is used while an icon is loading and when the game has no
+            // icon for this gear, so the second row never jumps or stretches.
+            GUI.color = new Color(0.55f, 0.62f, 0.65f, 0.16f * alpha);
+            GUI.DrawTexture(slotRect, Texture2D.whiteTexture);
+            GUI.color = new Color(0.66f, 0.72f, 0.75f, 0.34f * alpha);
+            float edge = Mathf.Max(1f, scale);
+            GUI.DrawTexture(new Rect(slotRect.x, slotRect.y, slotRect.width, edge), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(slotRect.x, slotRect.yMax - edge, slotRect.width, edge), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(slotRect.x, slotRect.y, edge, slotRect.height), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(slotRect.xMax - edge, slotRect.y, edge, slotRect.height), Texture2D.whiteTexture);
+        }
+        if (string.IsNullOrEmpty(line)) return;
+        float slotWidth = GearIconPolicy.SlotWidth(scale);
+        var textRect = new Rect(rect.x + slotWidth, rect.y, Mathf.Max(0f, rect.width - slotWidth), rect.height);
+        if (textRect.width <= 0f) return;
+        var styled = card.Source.StyledName;
+        if (styled == null)
+        {
+            Label(textRect, Fit(_detailStyle, line, textRect.width), _detailStyle, GearTone, alpha, scale);
+            return;
+        }
+        float cursor = textRect.x;
+        int bodyEnd = styled.BadgeIndex < 0 ? styled.Runs.Length : styled.BadgeIndex;
+        float reserve = 0f;
+        for (int i = bodyEnd; i < styled.Runs.Length; i++) reserve += TextWidth(_detailStyle, styled.Runs[i].Text);
+        if (reserve > textRect.width * 0.50f) { reserve = 0f; bodyEnd = styled.Runs.Length; }
+        for (int i = 0; i < bodyEnd; i++)
+        {
+            var run = styled.Runs[i];
+            float space = textRect.xMax - cursor - reserve;
+            cursor += PaintGearRun(textRect, cursor, space, run.Text, RunColor(run.Rgba), alpha, scale);
+            if (TextWidth(_detailStyle, run.Text) > space + 0.01f) break;
+        }
+        for (int i = bodyEnd; i < styled.Runs.Length; i++)
+        {
+            var run = styled.Runs[i];
+            cursor += PaintGearRun(textRect, cursor, textRect.xMax - cursor, run.Text, RunColor(run.Rgba), alpha, scale);
+        }
+    }
+
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+    private float TextWidth(GUIStyle style, string text)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+        // One entry per measurement in the active stack. Reordering only causes misses.
+        int i = _measureIndex++;
+        if (i == _widths.Count) _widths.Add(default);
+        var old = _widths[i];
+        if (ReferenceEquals(old.Style, style) && old.Text == text) return old.Width;
+        _measure.text = text;
+        float width = Mathf.Ceil(style.CalcSize(_measure).x) + 1f;
+        _widths[i] = (style, text, width);
+        return width;
+    }
+
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+    private string Fit(GUIStyle style, string text, float width)
+    {
+        if (TextWidth(style, text) <= width + 0.01f) return text;
+        if (width < TextWidth(style, "…")) return string.Empty;
+        int low = 0, high = text.Length;
+        while (low < high)
+        {
+            int mid = (low + high + 1) / 2;
+            int end = char.IsHighSurrogate(text[mid - 1]) ? mid - 1 : mid;
+            if (TextWidth(style, text.Substring(0, end) + "…") <= width) low = mid;
+            else high = mid - 1;
+        }
+        if (low > 0 && char.IsHighSurrogate(text[low - 1])) low--;
+        return text.Substring(0, low) + "…";
+    }
+
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+    private float MetricsWidth(KillCard card, float scale)
+    {
+        float distance = Plugin.ShowDistance.Value ? TextWidth(_metricStyle, card.DistanceText) : 0;
+        float health = Plugin.ShowEnemyHealth.Value ? TextWidth(_metricStyle, card.HealthText) : 0;
+        float width = Mathf.Max(distance, health);
+        return width > 0 ? width + 16f * scale : 0f;
+    }
+
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
     private float MeasureCardWidth(VisibleKillCard visible, float iconSize, float scale, float maxWidth)
     {
         var card = visible.Card;
-        string title = CardTitle(card);
-        string detail = FeedbackPolicy.CardDetail(card, Plugin.ShowDistance.Value, Plugin.ShowEnemyHealth.Value);
-        _titleStyle.fontSize = Mathf.RoundToInt(13f * scale);
-        _detailStyle.fontSize = Mathf.RoundToInt(12f * scale);
-        float textWidth = Mathf.Max(_titleStyle.CalcSize(new GUIContent(title)).x, _detailStyle.CalcSize(new GUIContent(detail)).x);
-        return FeedbackPolicy.CardWidth(iconSize, textWidth, scale, maxWidth);
+        float text = Mathf.Max(TextWidth(_titleStyle, CardTitle(card)), GearWidth(card, GearLine(card), scale));
+        return FeedbackPolicy.CardWidth(iconSize, Mathf.Max(182f * scale, text + MetricsWidth(card, scale) + 3f), scale, maxWidth);
+    }
+
+    private static void Label(Rect box, string value, GUIStyle style, Color tone, float alpha, float scale)
+    {
+        if (string.IsNullOrEmpty(value) || box.width <= 0) return;
+        GUI.color = new Color(0.01f, 0.02f, 0.025f, 0.85f * alpha);
+        GUI.Label(new Rect(box.x + scale, box.y + scale, box.width, box.height), value, style);
+        GUI.color = new Color(tone.r, tone.g, tone.b, alpha);
+        GUI.Label(box, value, style);
     }
     // Height of one card: icon + padding, plus the flight badge row when the kill is a flyer. The badge sits
     // BELOW the icon box (same geometry as the head-top path, review I5) so the row has to be reserved.
     private static float CardHeight(float iconSize, float scale)
     {
-        float baseHeight = Mathf.Max(50f * scale, iconSize + 10f * scale);
+        float baseHeight = GearIconPolicy.BaseCardHeight(iconSize, scale);
         float badge = KillIconPolicy.BadgeSize(iconSize);
         return badge > 1f ? baseHeight + badge + KillIconPolicy.BadgeGap(iconSize) : baseHeight;
     }
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
     private void DrawCard(VisibleKillCard visible, Rect rect, float iconSize, float scale)
     {
         var card = visible.Card;
@@ -104,7 +266,8 @@ public sealed class KillHud : MonoBehaviour
         GUI.color = new Color(0.28f, 0.31f, 0.32f, FeedbackPolicy.RuleAlpha(panel) * alpha);
         GUI.DrawTexture(new Rect(rect.x, rect.y, rect.width, scale), Texture2D.whiteTexture);
         Color tone = card.Tier == KillTier.Boss ? HeavyTone : weak ? Accent : Ink;
-        var iconRect = new Rect(rect.x + 8f * scale, rect.y + (rect.height - iconSize) * 0.5f, iconSize, iconSize);
+        float badgeSpace = card.Flight == KillFlight.None ? 0 : KillIconPolicy.BadgeSize(iconSize) + KillIconPolicy.BadgeGap(iconSize);
+        var iconRect = new Rect(rect.x + 8f * scale, rect.y + (rect.height - iconSize - badgeSpace) * 0.5f, iconSize, iconSize);
         GUI.color = new Color(1, 1, 1, alpha);
         // The icon family follows the SAME tier the kill cue consumed (light/medium/heavy), through the one
         // shared mapping in KillIconPolicy - the killing limb NEVER picks the raster (1.2.15 did, so a weakspot
@@ -117,93 +280,201 @@ public sealed class KillHud : MonoBehaviour
         KillIconHud.DrawFlightMark(card.Flight, iconRect.center.x, iconRect.yMax + KillIconPolicy.BadgeGap(iconSize), badge, alpha);
         float left = iconRect.xMax + 10f * scale;
         float available = rect.xMax - left - 12f * scale;
-        string title = CardTitle(card);
-        _titleStyle.fontSize = Mathf.RoundToInt(13f * scale);
-        var titleRect = new Rect(left, rect.center.y - 20f * scale, available, 22f * scale);
-        int titleMinSize = Mathf.RoundToInt(8f * scale);
-        while (_titleStyle.fontSize > titleMinSize && _titleStyle.CalcSize(new GUIContent(title)).x > available) _titleStyle.fontSize--;
-        GUI.color = new Color(0f, 0f, 0f, 0.65f * alpha);
-        GUI.Label(new Rect(titleRect.x + scale, titleRect.y + scale, titleRect.width, titleRect.height), title, _titleStyle);
-        GUI.color = new Color(tone.r, tone.g, tone.b, alpha);
-        GUI.Label(titleRect, title, _titleStyle);
-        string detail = FeedbackPolicy.CardDetail(card, Plugin.ShowDistance.Value, Plugin.ShowEnemyHealth.Value);
-        _detailStyle.fontSize = Mathf.RoundToInt(12f * scale);
-        var content = new GUIContent(detail);
-        int minSize = Mathf.RoundToInt(8f * scale);
-        while (_detailStyle.fontSize > minSize && _detailStyle.CalcSize(content).x > available) _detailStyle.fontSize--;
-        var detailRect = new Rect(left, rect.center.y + 1f * scale, available, 19f * scale);
-        GUI.color = new Color(0f, 0f, 0f, 0.65f * alpha);
-        GUI.Label(new Rect(detailRect.x + scale, detailRect.y + scale, detailRect.width, detailRect.height), detail, _detailStyle);
-        GUI.color = new Color(Ink.r, Ink.g, Ink.b, 0.96f * alpha);
-        GUI.Label(detailRect, detail, _detailStyle);
+        float metricsDesired = MetricsWidth(card, scale);
+        float metrics = GearIconPolicy.MetricsWidth(available, metricsDesired, scale);
+        float body = Mathf.Max(0f, available - metrics);
+        float top = rect.center.y - GearIconPolicy.ContentHeight(scale) * 0.5f;
+        var first = new Rect(left, top, body, 21f * scale);
+        var second = new Rect(left, top + 22f * scale, body, GearIconPolicy.RowHeight(scale));
+        Label(first, Fit(_titleStyle, CardTitle(card), body), _titleStyle, tone, alpha, scale);
+        DrawGear(second, card, GearLine(card), alpha, scale);
+        float right = left + body + 10f * scale;
+        float slot = Mathf.Max(0, metrics - 10f * scale);
+        if (Plugin.ShowDistance.Value) Label(new Rect(right, first.y, slot, first.height), Fit(_metricStyle, card.DistanceText, slot), _metricStyle, Ink, alpha, scale);
+        if (Plugin.ShowEnemyHealth.Value) Label(new Rect(right, second.y, slot, second.height), Fit(_metricStyle, card.HealthText, slot), _metricStyle, Ink, alpha * 0.85f, scale);
     }
-    // Card layout, unchanged - except that each card is now asked whether its own kill is presented by a head
-    // icon (review F1). Compaction happens in the snapshot array so the stack layout still counts only the
-    // cards that are actually painted.
+
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+    private void DrawScore(ScoreView score, float y, float scale, float maximum)
+    {
+        if (score.Alpha <= 0 || (score.HitPoints == 0 && score.KillPoints == 0)) return;
+        bool zh = KillPolicy.IsChinese(Plugin.Language.Value);
+        var key = (score.HitPoints, score.KillPoints, score.Streak, score.Estimated, zh);
+        if (_scoreKey != key)
+        {
+            _summary = score.Breakdown(zh);
+            _points = (score.Estimated ? "~+" : "+") + KillCounterTotals.Saturate(score.HitPoints, score.KillPoints);
+            _scoreKey = key;
+        }
+        string summary = _summary, points = _points;
+        float number = TextWidth(_pointsStyle, points);
+        float gap = 20f * scale;
+        float width = Mathf.Min(maximum, TextWidth(_detailStyle, summary) + number + gap + 3f);
+        float x = FeedbackPolicy.CenteredCardX(Screen.width, width, Plugin.HorizontalOffset.Value, 12f);
+        float left = Mathf.Max(0f, width - number - gap);
+        Label(new Rect(x, y, left, 24f * scale), Fit(_detailStyle, summary, left), _detailStyle, Ink, score.Alpha, scale);
+        Label(new Rect(x + width - number, y, number, 24f * scale), points, _pointsStyle, Gold, score.Alpha, scale);
+    }
+
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
     private void DrawCards()
     {
-        VisibleKillCard[] cards = KillTracker.Snapshot(Time.unscaledTime);
+        EnsureStylesForDraw();
         float now = Time.unscaledTime;
+        VisibleKillCard[] cards = _snapshot = KillTracker.Snapshot(now, _snapshot);
         int painted = 0;
+        int logMask = 0;
         for (int i = 0; i < cards.Length; i++)
             if (PaintsCard(cards[i].Card, Plugin.KillCardEnabled == null || Plugin.KillCardEnabled.Value)) cards[painted++] = cards[i];
-        if (painted == 0) return;
+        if (Plugin.KillCardEnabled != null && !Plugin.KillCardEnabled.Value) return;
+        ScoreView score = KillTracker.Counters.Score(Environment.TickCount64);
+        if (painted == 0 && score.Alpha <= 0) return;
         float resolution = Mathf.Clamp(Screen.height / 1080f, 0.75f, 1.6f);
+        _measureIndex = 0;
+        if (_resolution != resolution)
+        {
+            _widths.Clear();
+            _titleStyle.fontSize = Mathf.RoundToInt(15f * resolution);
+            _detailStyle.fontSize = Mathf.RoundToInt(13f * resolution);
+            _metricStyle.fontSize = Mathf.RoundToInt(12f * resolution);
+            _pointsStyle.fontSize = Mathf.RoundToInt(17f * resolution);
+            _resolution = resolution;
+        }
         float icon = FeedbackPolicy.Clamp(Plugin.IconSize.Value, 26f, 76f, KillDefaults.IconSize) * resolution;
         // Review I5: measure the tallest needed card (icon + the badge row when it is a flyer) once, so a
         // badge drawn below the icon box always stays inside the panel and the stack stays aligned.
-        float height = 0f;
-        for (int i = 0; i < painted; i++) height = Mathf.Max(height, CardHeight(icon, resolution));
+        float height = CardHeight(icon, resolution);
+        float step = height + 5f * resolution;
+        int fit = Math.Max(1, (int)((Screen.height - 24f - 32f * resolution) / step));
+        int first = Math.Max(0, painted - fit);
         float maxWidth = Mathf.Max(0f, Mathf.Min(Screen.width - 32f, 430f * resolution));
-        float baseY = Mathf.Clamp(Screen.height * 0.78f + Plugin.VerticalOffset.Value, height * painted, Screen.height - height - 12f);
+        float baseY = Mathf.Clamp(Screen.height * 0.78f + Plugin.VerticalOffset.Value,
+            12f + Mathf.Max(0, painted - first - 1) * step, Screen.height - height - 32f * resolution - 12f);
         float maxDistance = Plugin.MaxDistance?.Value ?? KillDefaults.MaxDistance;
-        for (int i = 0; i < painted; i++)
+        float width = 0f;
+        for (int i = first; i < painted; i++)
         {
-            // Re-resolve name mapping + distance ceiling here, so editing the cfg or the name
-            // table updates cards that are already visible (history/ownership stays untouched).
-            var shown = new VisibleKillCard(CardPresentation.Resolve(cards[i].Card, EnemyNames.Resolve, maxDistance), cards[i].Alpha);
+            var original = cards[i].Card;
+            ref var view = ref original.Presentation;
+            if (view.Card == null || view.Revision != EnemyNames.Revision || view.Limit != maxDistance)
+                view = (EnemyNames.Revision, maxDistance, CardPresentation.Resolve(cards[i].Card, EnemyNames.Resolve, maxDistance));
+            var shown = new VisibleKillCard(view.Card, cards[i].Alpha);
+            if (_layoutLogs < 8 && !cards[i].Card.LayoutLogged)
+            {
+                cards[i].Card.LayoutLogged = true;
+                logMask |= 1 << i;
+            }
+            cards[i] = shown;
+            width = Mathf.Max(width, MeasureCardWidth(shown, icon, resolution, maxWidth));
+        }
+        float x = FeedbackPolicy.CenteredCardX(Screen.width, width, Plugin.HorizontalOffset.Value, 12f);
+        for (int i = first; i < painted; i++)
+        {
+            var shown = cards[i];
             float age = Mathf.Max(0, now - shown.Card.CreatedAt);
             float enter = Mathf.Pow(1f - Mathf.Clamp01(age / 0.16f), 3f);
-            float y = baseY - (painted - 1 - i) * (height + 5f * resolution) + enter * 7f * resolution;
-            float width = MeasureCardWidth(shown, icon, resolution, maxWidth);
-            float x = FeedbackPolicy.CenteredCardX(Screen.width, width, Plugin.HorizontalOffset.Value, 12f);
-            if (_layoutLogs++ < 8) Plugin.Instance?.Log.LogInfo($"[HUD] card layout enemy={shown.Card.EnemyName};x={x:0.0};width={width:0.0};center={x + width * 0.5f:0.0};screenCenter={Screen.width * 0.5f:0.0};screen={Screen.width}x{Screen.height}");
+            float y = baseY - (painted - 1 - i) * step + enter * 7f * resolution;
+            if ((logMask & (1 << i)) != 0 && _layoutLogs < 8)
+            {
+                _layoutLogs++;
+                Plugin.Instance?.Log.LogInfo($"[HUD] card layout enemy={shown.Card.EnemyName};estimated={shown.Card.Estimated};gear={shown.Card.Source.Origin};x={x:0.0};width={width:0.0};center={x + width * 0.5f:0.0};screenCenter={Screen.width * 0.5f:0.0};screen={Screen.width}x{Screen.height}");
+            }
             DrawCard(shown, new Rect(x, y, width, height), icon, resolution);
         }
+        DrawScore(score, baseY + height + 8f * resolution, resolution, maxWidth);
     }
 
-    // One rule, in KillIconPolicy, for "is this kill's card painted": Card mode keeps every card, Head mode
-    // paints the card of a kill whose own head icon is absent or undrawable, and never both at once.
     // The card channel is its own switch now: a card is painted whenever Card/Enabled is on, and the
     // head icon (KillIcon/HeadEnabled) is drawn independently. Both can show for the same kill.
     internal static bool PaintsCard(KillCard card, bool cardEnabled)
         => card != null && KillViewPolicy.CardVisible(cardEnabled, gameVisible: true);
     // Both presentations read the same three tier slots, which are themselves named by the one tier -> BFV
     // raster mapping in KillIconPolicy (KillIconPolicy.TierIconKey / TierIconFile).
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
     private Texture2D TierIcon(KillTier tier)
         => tier == KillTier.Elite ? _weakIcon : tier == KillTier.Boss ? _heavyIcon : _normalIcon;
+    // Style preparation is spread across Repaint frames instead of building all four GUIStyles on the
+    // first one. DrawCards still calls the bounded EnsureStyles fallback if a card arrives before then.
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+    private void PrepareNextStyle()
+    {
+        if (_styleStep == 0)
+        {
+            _titleStyle = new GUIStyle(GUI.skin.label) { fontSize = 15, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleLeft, clipping = TextClipping.Clip, richText = false, wordWrap = false, padding = new RectOffset(0,0,0,0) };
+            _styleStep = 1;
+            return;
+        }
+        if (_styleStep == 1)
+        {
+            _detailStyle = new GUIStyle(_titleStyle) { fontSize = 13, fontStyle = FontStyle.Normal };
+            _styleStep = 2;
+            return;
+        }
+        if (_styleStep == 2)
+        {
+            _metricStyle = new GUIStyle(_titleStyle) { fontSize = 12, alignment = TextAnchor.MiddleRight };
+            _styleStep = 3;
+            return;
+        }
+        if (_styleStep == 3)
+        {
+            _pointsStyle = new GUIStyle(_metricStyle);
+            _styleStep = 4;
+        }
+    }
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
     private void EnsureStyles()
     {
-        if (_titleStyle != null) return;
-        _titleStyle = new GUIStyle(GUI.skin.label) { fontSize = 15, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleLeft, clipping = TextClipping.Clip, richText = false };
-        _detailStyle = new GUIStyle(GUI.skin.label) { fontSize = 13, alignment = TextAnchor.MiddleLeft, clipping = TextClipping.Clip, richText = false };
+        while (_styleStep < 4) PrepareNextStyle();
+    }
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+    private void EnsureStylesForDraw()
+    {
+        if (_styleStep < 4) EnsureStyles();
     }
     // Icon files are only *scheduled* here (Update): the probe/read happens on a worker inside
     // IconPipeline, so a slow or locked PNG can never stall a frame and OnGUI never touches the disk.
     // The file names AND the cache keys come from KillIconPolicy, i.e. the very mapping the head-top
     // icons use, so the two presentations can never drift apart.
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
     private void TickCardIcons(float now)
     {
-        if (_iconRoot == null) _iconRoot = IconTextureCache.IconRoot();
-        string normalKey = KillIconPolicy.TierIconKey(KillTier.Minor);
-        string weakKey = KillIconPolicy.TierIconKey(KillTier.Elite);
-        string heavyKey = KillIconPolicy.TierIconKey(KillTier.Boss);
-        _normalPath = Path.Combine(_iconRoot, KillIconPolicy.TierIconFile(KillTier.Minor));
-        _weakPath = Path.Combine(_iconRoot, KillIconPolicy.TierIconFile(KillTier.Elite));
-        _heavyPath = Path.Combine(_iconRoot, KillIconPolicy.TierIconFile(KillTier.Boss));
-        _icons.Tick(normalKey, _normalPath, now);
-        _icons.Tick(weakKey, _weakPath, now);
-        _icons.Tick(heavyKey, _heavyPath, now);
+        if (_normalPath == null)
+        {
+            string root = IconTextureCache.IconRoot();
+            _normalPath = Path.Combine(root, KillIconPolicy.TierIconFile(KillTier.Minor));
+            _weakPath = Path.Combine(root, KillIconPolicy.TierIconFile(KillTier.Elite));
+            _heavyPath = Path.Combine(root, KillIconPolicy.TierIconFile(KillTier.Boss));
+        }
+        _icons.Tick(KillIconPolicy.TierIconKey(KillTier.Minor), _normalPath, now);
+        _icons.Tick(KillIconPolicy.TierIconKey(KillTier.Elite), _weakPath, now);
+        _icons.Tick(KillIconPolicy.TierIconKey(KillTier.Boss), _heavyPath, now);
+        // Gear icons are scheduled here (worker probe/read); OnGUI only looks up the applied texture.
+        VisibleKillCard[] cards = _gearSnapshot = KillTracker.Snapshot(now, _gearSnapshot);
+        if (_gearProbeAt.Count > 64) _gearProbeAt.Clear();
+        for (int i = 0; i < cards.Length; i++)
+        {
+            GearCredit source = cards[i].Card.Source;
+            if (string.IsNullOrEmpty(source.IconKey)) continue;
+            string path = source.IconPath;
+            if (string.IsNullOrEmpty(path) && GearIconPolicy.ShouldRequestGeneration(source.GearChecksum, path))
+            {
+                if (!_gearProbeAt.TryGetValue(source.IconKey, out float next) || now >= next)
+                {
+                    _gearProbeAt[source.IconKey] = now + GearIconPolicy.RetryResolveSeconds;
+                    path = GearIconApi.Path(source.GearChecksum);
+                }
+            }
+            if (string.IsNullOrEmpty(path))
+            {
+                if (_gearUnresolvedLogged.Add(source.IconKey))
+                    Plugin.Instance?.Log.LogWarning($"[HUD] gear icon unresolved;key={source.IconKey};placeholder=kept");
+                continue;
+            }
+            if (_gearResolvedLogged.Add(source.IconKey + "|" + path))
+                Plugin.Instance?.Log.LogInfo($"[HUD] gear icon path resolved;key={source.IconKey};file={HotReloadPolicy.SafeFileName(path)}");
+            _icons.Tick(source.IconKey, path, now);
+        }
         if (_iconsLogged) return;
         _iconsLogged = true;
         Plugin.Instance?.Log.LogInfo($"[HUD] icon slots registered normal={HotReloadPolicy.SafeFileName(_normalPath)};weakspot={HotReloadPolicy.SafeFileName(_weakPath)};heavy={HotReloadPolicy.SafeFileName(_heavyPath)};layout=two-line;health-tiers=icon-family;hot-reload=stamp");
@@ -211,6 +482,7 @@ public sealed class KillHud : MonoBehaviour
 
     // OnGUI-side: pure lookup of whatever the pipeline last applied (may be null while the first
     // load is still running, which simply draws no icon for a frame or two).
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
     private void VisibleIcons()
     {
         _normalIcon = _icons.Texture(KillIconPolicy.TierIconKey(KillTier.Minor));
@@ -218,5 +490,6 @@ public sealed class KillHud : MonoBehaviour
         _heavyIcon = _icons.Texture(KillIconPolicy.TierIconKey(KillTier.Boss));
     }
 
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
     private void Warn(string stage, string detail) { if (_warnings++ < 5) Plugin.Instance?.Log.LogWarning("[HUD] " + stage + ": " + detail); }
 }

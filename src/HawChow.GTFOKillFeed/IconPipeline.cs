@@ -53,10 +53,9 @@ internal sealed class IconPipeline
         internal readonly AssetReloadState State = new();
         internal object Texture;
         internal string LoadedPath;
+        internal string ContentHash;
         internal float NextProbeAt;
         internal bool Warned;
-        internal DateTime PendingWriteUtc;
-        internal long PendingLength = -1;
     }
 
     private sealed class Job
@@ -68,8 +67,9 @@ internal sealed class IconPipeline
         internal long Length;
         internal bool Ok;
         internal byte[] Bytes;
+        internal string ContentHash;
         internal string Error;
-        internal int Generation;
+        internal Slot Owner;
     }
 
     private readonly IIconIo _io;
@@ -77,10 +77,9 @@ internal sealed class IconPipeline
     private readonly IIconJobRunner _runner;
     private readonly Action<string> _warn;
     private readonly Dictionary<string, Slot> _slots = new();
-    private readonly Queue<Job> _done = new();
-    private readonly object _gate = new();
+    // One worker at a time. The main thread owns the busy flag until it consumes the result.
+    private volatile Job _done;
     private bool _inFlight;
-    private int _generation;
 
     internal IconPipeline(IIconIo io, IIconSink sink, IIconJobRunner runner, Action<string> warn)
     {
@@ -90,33 +89,39 @@ internal sealed class IconPipeline
         _warn = warn;
     }
 
-    internal bool InFlight
-    {
-        get { lock (_gate) return _inFlight; }
-    }
-
     internal object Texture(string key)
         => key != null && _slots.TryGetValue(key, out var slot) ? slot.Texture : null;
 
     internal string LoadedPath(string key)
         => key != null && _slots.TryGetValue(key, out var slot) ? slot.LoadedPath : null;
 
+    internal bool TrackContentHash { get; set; }
+    internal string LoadedHash(string key)
+        => key != null && _slots.TryGetValue(key, out var slot) ? slot.ContentHash : null;
+
     internal int FailureCount(string key)
         => key != null && _slots.TryGetValue(key, out var slot) ? slot.State.Failures : 0;
-
-    internal int SlotCount => _slots.Count;
 
     // Main thread. Never blocks: work is handed to the injected runner and applied on later ticks.
     internal void Tick(string key, string path, float now)
     {
         if (string.IsNullOrWhiteSpace(key)) return;
-        var slot = SlotFor(key);
-        DrainResults(now);
-        if (string.IsNullOrWhiteSpace(path)) return;
-        // A configured path change invalidates any in-flight work for the previous path, even while a
-        // job is still running, so a late result can never be applied to the new slot.
-        if (!string.Equals(slot.State.Path, path, StringComparison.Ordinal)) GenerationFor(key, path);
+        _slots.TryGetValue(key, out var slot);
+        // A new slot is also the request identity. Even A -> B -> A cannot revive the first A.
+        if (slot != null && slot.State.Path != path)
+        {
+            _slots.Remove(key);
+            Release(slot.Texture);
+            slot = null;
+        }
+        if (_done != null) DrainResults(now);
         if (_inFlight) return;
+        if (string.IsNullOrWhiteSpace(path)) return;
+        if (slot == null)
+        {
+            _slots[key] = slot = new Slot();
+            slot.State.Path = path;
+        }
         if (!HotReloadPolicy.ShouldProbe(now, slot.NextProbeAt)) return;
         if (TeammateMarkPolicy.IsNetworkPath(path))
         {
@@ -127,7 +132,7 @@ internal sealed class IconPipeline
             return;
         }
         slot.NextProbeAt = now + ProbeInterval(slot.State);
-        StartProbe(key, path);
+        Start(new Job { Key = key, Path = path, Owner = slot });
     }
 
     private static float ProbeInterval(AssetReloadState state)
@@ -136,106 +141,45 @@ internal sealed class IconPipeline
         return backoff > HotReloadPolicy.FileProbeSeconds ? backoff : HotReloadPolicy.FileProbeSeconds;
     }
 
-    private Slot SlotFor(string key)
+    private void Start(Job job)
     {
-        if (_slots.TryGetValue(key, out var slot)) return slot;
-        slot = new Slot();
-        _slots[key] = slot;
-        return slot;
-    }
-
-    private void StartProbe(string key, string path)
-    {
-        int generation = GenerationFor(key, path);
-        lock (_gate) _inFlight = true;
+        _inFlight = true;
         _runner.Run(() =>
         {
-            var job = new Job { Key = key, Path = path, Generation = generation };
             try
             {
-                job.Ok = _io.TryProbe(path, out DateTime stamp, out long length, out string error);
-                job.WriteUtc = stamp;
-                job.Length = length;
-                job.Error = error;
+                if (job.ReadPhase)
+                {
+                    job.Bytes = _io.TryRead(job.Path, MaxIconBytes, out job.Error);
+                    job.Ok = job.Bytes != null && job.Bytes.Length > 0;
+                    if (job.Ok && TrackContentHash)
+                        job.ContentHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(job.Bytes));
+                }
+                else job.Ok = _io.TryProbe(job.Path, out job.WriteUtc, out job.Length, out job.Error);
             }
             catch (Exception error) { job.Ok = false; job.Error = error.GetType().Name; }
-            Complete(job);
+            _done = job;
         });
-    }
-
-    private void StartRead(string key, string path, DateTime writeUtc, long length)
-    {
-        int generation = GenerationFor(key, path);
-        var slot = SlotFor(key);
-        slot.PendingWriteUtc = writeUtc;
-        slot.PendingLength = length;
-        lock (_gate) _inFlight = true;
-        _runner.Run(() =>
-        {
-            var job = new Job { Key = key, Path = path, ReadPhase = true, Generation = generation };
-            try
-            {
-                job.Bytes = _io.TryRead(path, MaxIconBytes, out string error);
-                job.Error = error;
-                job.Ok = job.Bytes != null && job.Bytes.Length > 0;
-            }
-            catch (Exception error) { job.Ok = false; job.Error = error.GetType().Name; }
-            Complete(job);
-        });
-    }
-
-    private void Complete(Job job)
-    {
-        lock (_gate)
-        {
-            _inFlight = false;
-            if (_done.Count < 32) _done.Enqueue(job);
-        }
-    }
-
-    private int GenerationFor(string key, string path)
-    {
-        var slot = SlotFor(key);
-        if (!string.Equals(slot.State.Path, path, StringComparison.Ordinal))
-        {
-            // A new path invalidates anything already running for the old one.
-            _generation++;
-            slot.State.Reset();
-            slot.State.Path = path;
-        }
-        return _generation;
     }
 
     private void DrainResults(float now)
     {
         for (int i = 0; i < MaxResultsPerTick; i++)
         {
-            Job job;
-            lock (_gate)
-            {
-                if (_done.Count == 0) return;
-                job = _done.Dequeue();
-            }
-            if (job == null || job.Key == null) continue;
-            var slot = SlotFor(job.Key);
-            if (job.Generation != _generation) continue;
-            if (!string.Equals(slot.State.Path, job.Path, StringComparison.Ordinal)) continue;
+            Job job = _done;
+            if (job == null) return;
+            _done = null;
+            _inFlight = false;
+            if (!_slots.TryGetValue(job.Key, out var slot) || slot != job.Owner) continue;
             if (job.ReadPhase) ApplyRead(slot, job, now);
-            else ApplyProbe(job, now);
+            else if (!job.Ok) MarkFailure(slot, now, string.IsNullOrEmpty(job.Error) ? "probe failed" : job.Error);
+            else if (slot.State.Evaluate(job.Path, job.WriteUtc, job.Length, now) == AssetReloadAction.Reload)
+            {
+                slot.State.MarkAttempt(now);
+                job.ReadPhase = true;
+                Start(job);
+            }
         }
-    }
-
-    private void ApplyProbe(Job job, float now)
-    {
-        var slot = SlotFor(job.Key);
-        if (!job.Ok)
-        {
-            MarkFailure(slot, now, string.IsNullOrEmpty(job.Error) ? "probe failed" : job.Error);
-            return;
-        }
-        if (slot.State.Evaluate(job.Path, job.WriteUtc, job.Length, now) != AssetReloadAction.Reload) return;
-        slot.State.MarkAttempt(now);
-        StartRead(job.Key, job.Path, job.WriteUtc, job.Length);
     }
 
     private void ApplyRead(Slot slot, Job job, float now)
@@ -256,13 +200,15 @@ internal sealed class IconPipeline
         object previous = slot.Texture;
         slot.Texture = texture;
         slot.LoadedPath = job.Path;
-        slot.State.MarkLoaded(job.Path, slot.PendingWriteUtc, slot.PendingLength, now);
-        // Exactly one texture is released per successful swap.
-        if (previous != null)
-        {
-            try { _sink.Release(previous); } catch { }
-        }
+        slot.ContentHash = job.ContentHash;
+        slot.State.MarkLoaded(job.Path, job.WriteUtc, job.Length, now);
+        Release(previous);
         slot.Warned = false;
+    }
+
+    private void Release(object texture)
+    {
+        if (texture != null) try { _sink.Release(texture); } catch { }
     }
 
     private void MarkFailure(Slot slot, float now, string reason)

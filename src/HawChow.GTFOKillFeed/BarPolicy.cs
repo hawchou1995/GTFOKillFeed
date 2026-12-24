@@ -114,7 +114,8 @@ internal static class BarPolicy
         int limit = Math.Max(1, maxChars);
         if (trimmed.Length <= limit) return trimmed;
         if (limit == 1) return "…";
-        return trimmed.Substring(0, limit - 1) + "…";
+        int end = char.IsHighSurrogate(trimmed[limit - 2]) ? limit - 2 : limit - 1;
+        return trimmed.Substring(0, end) + "…";
     }
 
     internal static string HeadPartLabel(string language)
@@ -194,9 +195,6 @@ internal static class BarPolicy
 
     private static bool ContainsAny(string value, string first, string second, string third, string fourth)
         => Contains(value, first) || Contains(value, second) || Contains(value, third) || Contains(value, fourth);
-
-    private static bool ContainsAny(string value, string first, string second, string third)
-        => Contains(value, first) || Contains(value, second) || Contains(value, third);
 
     private static bool ContainsAny(string value, string first, string second)
         => Contains(value, first) || Contains(value, second);
@@ -537,7 +535,9 @@ internal static class BarPolicy
 
     internal const int MaxStaggerTokens = 3;
 
-    // One token per confirmable item, in the fixed order limbs / torso / normal. An item with no confirmable value is
+    // One label per confirmed value. Keep the original full-precision numbers.
+    // (English: "Limb 40", "Torso 50", "Thresh 80"). Only the LABEL is shortened - the value is still the game's own
+    // theoretical threshold from GroupValue/ThresholdValue, so no meaning moved. An item with no confirmable value is
     // the EMPTY string: the row omits it entirely (no dash, no 0) and a row with no item is not drawn at all.
     internal static void StaggerTokens(StaggerValues values, string language, out string limbs, out string torso, out string normal)
     {
@@ -545,20 +545,21 @@ internal static class BarPolicy
         string limbValue = GroupValue(values.Limbs);
         string torsoValue = GroupValue(values.Torso);
         string normalValue = values.HasNormal ? ThresholdValue(values.NormalThreshold) : string.Empty;
-        limbs = limbValue.Length == 0 ? string.Empty : (chinese ? "[四肢：" + limbValue + "]" : "[Limb " + limbValue + "]");
-        torso = torsoValue.Length == 0 ? string.Empty : (chinese ? "[躯体：" + torsoValue + "]" : "[Torso " + torsoValue + "]");
-        normal = normalValue.Length == 0 ? string.Empty
-            : (chinese ? "[普通(阈值)：" + normalValue + "]" : "[Hitreact(max) " + normalValue + "]");
+        limbs = limbValue.Length == 0 ? string.Empty : (chinese ? "四肢 " + limbValue : "Limb " + limbValue);
+        torso = torsoValue.Length == 0 ? string.Empty : (chinese ? "躯体 " + torsoValue : "Torso " + torsoValue);
+        normal = normalValue.Length == 0 ? string.Empty : (chinese ? "阈值 " + normalValue : "Thresh " + normalValue);
     }
 
     // How many items the row really carries: 0 means "draw nothing and occupy nothing".
     internal static int StaggerTokenCount(StaggerValues values)
         => (values.Limbs.HasValue ? 1 : 0) + (values.Torso.HasValue ? 1 : 0) + (values.HasNormal ? 1 : 0);
 
+    // The one-line row: the present tokens joined by a single separator, so an omitted item leaves neither a hole nor a
+    // doubled separator. `_labelStagger` in EnemyBar is exactly this string, so its cached text can be drawn as-is.
     internal static string StaggerLine(StaggerValues values, string language)
     {
         StaggerTokens(values, language, out string limbs, out string torso, out string normal);
-        return limbs + torso + normal;
+        return StaggerJoin(limbs, torso, normal);
     }
 
     // ---- 1.2.23: shared text origin and left-anchored row layout ------------------------------------
@@ -641,4 +642,473 @@ internal static class BarPolicy
 
     // The row hangs directly under the bar; the caller still owns the final on-screen check.
     internal static float StaggerRowY(float barBottom, int screenHeight) => barBottom + 2f * ResolutionScale(screenHeight);
+    // =================================================================================================================
+    // 1.2.38: the focused-enemy COLUMN. Distance, name (+ a one-step-smaller weakspot note), the thin bar, the health
+    // readout and the compact stagger row share ONE vertical axis, and the whole column is placed against the
+    // projected head - above it when it fits, beside the head point when it does not, hidden when neither works, so
+    // the rows can never sit on the monster. Every helper here is pure (no UnityEngine type), so the placement, the
+    // row stack and the death timing are unit-tested and can drive a synthetic preview.
+    // =================================================================================================================
+
+    // The frozen kill frame: 0.3 s at full opacity, then a 0.15 s fade. Both are seconds.
+    internal const float DeathHoldSeconds = 0.30f;
+    internal const float DeathFadeSeconds = 0.15f;
+    // Clear screen space the whole column keeps above the projected silhouette top (1080p pixels, scaled).
+    internal const float BlockClearancePixels = 2f;
+    // Clear screen space between the target's projected SILHOUETTE EDGE and a side-placed column (1080p pixels, scaled).
+    // Measured from the contour, never from the head point.
+    internal const float SideGapPixels = 6f;
+    // Half-size of the reticle keep-out square measured from the screen centre (1080p pixels, scaled). The whole column -
+    // stagger row included - has to stay outside it; the old MaxScreenFraction line only constrained the bar row, which
+    // is why the health/stagger rows could still land on the crosshair.
+    internal const float ReticleSafeHalfPixels = 26f;
+    // A small deadband stops the column from flip-flopping between "above" and a side placement on the boundary.
+    internal const float PlacementDeadbandPixels = 4f;
+    // The weakspot note and the distance row are exactly one step smaller than the name/health row.
+    internal const int NoteFontStep = 2;
+    internal const string StaggerSeparator = " · ";
+    internal const string NoDistanceText = "—";
+
+    internal enum BarPlacement { Hidden = 0, Above = 1, Right = 2, Left = 3 }
+
+    // Row rects measured from the TOP of the whole column (0 = top of the highest present row). A row whose height is 0
+    // is ABSENT and therefore also spends no gap, so hiding the name, the numbers or the stagger line cannot leave a
+    // hole in the column.
+    internal readonly struct BarRows
+    {
+        internal readonly float DistanceY, DistanceHeight;
+        internal readonly float NameY, NameHeight;
+        internal readonly float BarY, BarHeight;
+        internal readonly float HealthY, HealthHeight;
+        internal readonly float StaggerY, StaggerHeight;
+        internal readonly float Height;
+
+        internal BarRows(float distanceY, float distanceHeight, float nameY, float nameHeight, float barY, float barHeight,
+            float healthY, float healthHeight, float staggerY, float staggerHeight, float height)
+        {
+            DistanceY = distanceY; DistanceHeight = distanceHeight;
+            NameY = nameY; NameHeight = nameHeight;
+            BarY = barY; BarHeight = barHeight;
+            HealthY = healthY; HealthHeight = healthHeight;
+            StaggerY = staggerY; StaggerHeight = staggerHeight;
+            Height = height;
+        }
+    }
+
+    // Distance, one shared name/health baseline, bar, then the measured status row(s).
+    internal static BarRows StackRows(float barHeight, float distanceHeight, float nameHeight, float healthHeight,
+        float staggerHeight, float gap)
+    {
+        float g = Positive(gap);
+        float bar = Positive(barHeight);
+        float d = Positive(distanceHeight);
+        float n = Positive(nameHeight);
+        float h = Positive(healthHeight);
+        float s = Positive(staggerHeight);
+        float y = 0f;
+        float distanceY = 0f;
+        if (d > 0f) { distanceY = y; y += d + g; }
+        float nameY = y, healthY = y;
+        float header = Math.Max(n, h);
+        if (header > 0f) y += header + g;
+        float barY = y;
+        y += bar;
+        float staggerY = 0f;
+        if (s > 0f) { staggerY = y + g; y = staggerY + s; }
+        return new BarRows(distanceY, d, nameY, n, barY, bar, healthY, h, staggerY, s, y);
+    }
+
+    internal static float RowGap(int screenHeight) => 2f * ResolutionScale(screenHeight);
+
+    // The one font step between the name/health row and the note/distance row.
+    internal static int NoteFontPixels(int basePixels)
+        => basePixels <= 0 ? 7 : Math.Max(7, basePixels - NoteFontStep);
+
+    internal readonly struct BlockPlacement
+    {
+        internal readonly BarPlacement Mode;
+        internal readonly float Left, Top, Width, Height;
+        internal BlockPlacement(BarPlacement mode, float left, float top, float width, float height)
+        {
+            Mode = mode;
+            Left = left;
+            Top = top;
+            Width = width;
+            Height = height;
+        }
+    }
+
+    // The target's projected silhouette in screen pixels. `Trusted` is false for the head-point fallback, and a fallback
+    // may NEVER produce a side placement: a head point has no width, and that is exactly how the old "gap from the head"
+    // placement ended up standing on a shoulder. `Top` is the conservative head top the above placement uses.
+    internal readonly struct ScreenBox
+    {
+        internal readonly float Left, Top, Right, Bottom;
+        internal readonly bool Trusted;
+
+        internal ScreenBox(float left, float top, float right, float bottom, bool trusted)
+        {
+            Left = left;
+            Top = top;
+            Right = right;
+            Bottom = bottom;
+            Trusted = trusted;
+        }
+
+        internal float Width => Right - Left;
+        internal float Height => Bottom - Top;
+        internal float CenterX => (Left + Right) * 0.5f;
+        internal bool IsValid => KillPolicy.IsFinite(Left) && KillPolicy.IsFinite(Top) && KillPolicy.IsFinite(Right) &&
+            KillPolicy.IsFinite(Bottom) && Right > Left && Bottom > Top;
+    }
+
+    // The fallback used when no trustworthy silhouette could be projected: a hairline box on the head point. Above still
+    // works from its top; side placements are refused instead of guessing a shoulder width.
+    internal static ScreenBox HeadPointBox(float screenX, float screenY)
+    {
+        float x = KillPolicy.IsFinite(screenX) ? screenX : 0f;
+        float y = KillPolicy.IsFinite(screenY) ? screenY : 0f;
+        return new ScreenBox(x - 0.5f, y, x + 0.5f, y + 0.5f, false);
+    }
+
+    // The column's pixel width is the WIDEST ROW, not the bar: a long name, a long note or a long stagger line is part of
+    // the rectangle that must not land on the monster or on the reticle.
+    internal static float ColumnWidth(float barWidth, float nameWidth, float noteWidth, float distanceWidth,
+        float numberWidth, float spacing)
+    {
+        float header = JoinedWidth(nameWidth, numberWidth, spacing);
+        return Math.Max(Math.Max(Positive(barWidth), Positive(distanceWidth)), Math.Max(header, Positive(noteWidth)));
+    }
+    internal static float JoinedWidth(float left, float right, float gap)
+    {
+        float a = Positive(left), b = Positive(right);
+        return a + b + (a > 0f && b > 0f ? Positive(gap) : 0f);
+    }
+
+    internal static void CompactTokens(string[] tokens)
+    {
+        int count = 0;
+        for (int i = 0; i < tokens.Length; i++)
+            if (!string.IsNullOrEmpty(tokens[i])) tokens[count++] = tokens[i];
+        while (count < tokens.Length) tokens[count++] = string.Empty;
+    }
+
+
+    // True when two screen rects share pixels: the column's rect and the reticle keep-out square are compared with this,
+    // so "the stagger row is on the crosshair" becomes a geometric fact instead of an eyeball on a screenshot.
+    internal static bool RectsOverlap(float left, float top, float right, float bottom,
+        float otherLeft, float otherTop, float otherRight, float otherBottom)
+        => left < otherRight && otherLeft < right && top < otherBottom && otherTop < bottom;
+
+    // True only when the candidate is the SAME object as the recorded one. Both halves are authoritative whenever both
+    // are known, so ANY conflict rejects (a matching pointer with a different instance id is a recycled slot, not the
+    // enemy that was focused). A half that was never recorded cannot veto, and cannot authorise on its own either.
+    internal static bool SameIdentity(long candidatePointer, int candidateId, long recordedPointer, int recordedId)
+    {
+        bool hasPointer = candidatePointer != 0 && recordedPointer != 0;
+        bool hasId = candidateId != int.MinValue && candidateId != 0 && recordedId != int.MinValue && recordedId != 0;
+        if (!hasPointer && !hasId) return false;
+        if (hasPointer && candidatePointer != recordedPointer) return false;
+        if (hasId && candidateId != recordedId) return false;
+        return true;
+    }
+
+    // A frozen kill frame may only be produced for a column that is REALLY on screen and belongs to the same object: a
+    // target that was switched in but never drawn has no rect to freeze, and the previous target's rect is not evidence.
+    internal static bool CanFreezeDrawn(bool drawn, long drawnPointer, int drawnId, long pointer, int id)
+        => drawn && SameIdentity(pointer, id, drawnPointer, drawnId);
+
+    // 1.2.38: the frozen-frame bookkeeping extracted as a PURE state machine, so the real production decisions (which
+    // object drew the last frame, which object owns a frozen frame, what a Setup / a Despawn / an unusable frame may
+    // clear) can be replayed off-engine without re-implementing the order anywhere. EnemyBar owns exactly one instance
+    // and calls exactly these methods; nothing here knows about Unity.
+    internal struct FreezeBook
+    {
+        private bool _drawn;
+        private long _drawnPointer;
+        private int _drawnId;
+        private bool _frozen;
+        private long _frozenPointer;
+        private int _frozenId;
+
+        internal bool Frozen => _frozen;
+        internal long FrozenPointer => _frozenPointer;
+        internal int FrozenId => _frozenId;
+        internal bool Drawn => _drawn;
+
+        // Recorded ONLY after a frame was really painted for this object (a rect that never made it to the screen is not
+        // evidence, and must not authorise a later freeze).
+        internal void RecordDrawn(long pointer, int id)
+        {
+            _drawn = pointer != 0 || id != int.MinValue;
+            _drawnPointer = pointer;
+            _drawnId = id;
+        }
+
+        internal void ClearDrawn()
+        {
+            _drawn = false;
+            _drawnPointer = 0L;
+            _drawnId = int.MinValue;
+        }
+
+        // A death may only freeze a frame THIS object drew; a fresh freeze replaces any previous one atomically.
+        internal bool TryBeginFreeze(long pointer, int id)
+        {
+            if (!CanFreezeDrawn(_drawn, _drawnPointer, _drawnId, pointer, id)) return false;
+            _frozen = true;
+            _frozenPointer = pointer;
+            _frozenId = id;
+            return true;
+        }
+
+        internal void ClearFreeze()
+        {
+            _frozen = false;
+            _frozenPointer = 0L;
+            _frozenId = int.MinValue;
+        }
+
+        internal bool IsFrozenOwner(long pointer, int id) => _frozen && SameIdentity(pointer, id, _frozenPointer, _frozenId);
+
+        // A Setup or a Setup-like reuse of THIS object is a new generation: it releases the frozen frame. A Setup of any
+        // OTHER object must leave the current target and its frozen frame completely alone.
+        internal bool ReleasesOnSetup(long pointer, int id, long targetPointer, int targetId)
+            => IsFrozenOwner(pointer, id) || SameIdentity(pointer, id, targetPointer, targetId);
+
+        // A Despawn / focus loss of the FROZEN owner must not wipe the frozen text or rect: the 0.30 s + 0.15 s still has
+        // to play out. It only drops the focus cache.
+        internal bool KeepsFrozenFrameOnFocusLoss(long pointer, int id) => IsFrozenOwner(pointer, id);
+    }
+
+    // Places the whole column (every row, not the 5 px bar) against the target's PROJECTED SILHOUETTE:
+    //   1. above it - bottom = silhouette top - clearance, and the whole column is lifted above the reticle keep-out
+    //      square when it would otherwise cross it;
+    //   2. beside it - starting at the silhouette's own left/right edge plus the gap, never at the head point;
+    //   3. hidden - the column may never sit on the monster or on the crosshair, and a column that cannot fit at all is
+    //      not drawn rather than clipped.
+    // The previous frame's mode is re-validated first, so a column on a boundary cannot flicker between placements.
+    internal static BlockPlacement PlaceBlock(BarPlacement previous, ScreenBox target, float blockWidth, BarRows rows,
+        int screenWidth, int screenHeight, float minFraction, float maxFraction, float verticalOffset)
+    {
+        float width = Positive(blockWidth);
+        float height = Positive(rows.Height);
+        if (screenWidth <= 0 || screenHeight <= 0 || width <= 0f || height <= 0f || !target.IsValid) return Hidden(width, height);
+        float scale = ResolutionScale(screenHeight);
+        float margin = 12f * scale;
+        float clearance = BlockClearancePixels * scale;
+        float sideGap = SideGapPixels * scale;
+        float deadband = PlacementDeadbandPixels * scale;
+        // The configured band (EnemyBar/MinScreenFraction..MaxScreenFraction) owns the BAR row again: a real bound, not
+        // decoration. The reticle keep-out square below is an ADDITIONAL bound for the WHOLE column.
+        float bandTop = FeedbackPolicy.Clamp(minFraction, 0.02f, 0.90f, DefaultMinScreenFraction) * screenHeight;
+        float bandBottom = FeedbackPolicy.Clamp(maxFraction, 0.05f, 0.95f, DefaultMaxScreenFraction) * screenHeight;
+        if (bandBottom < bandTop)
+        {
+            float swap = bandTop;
+            bandTop = bandBottom;
+            bandBottom = swap;
+        }
+        float offset = KillPolicy.IsFinite(verticalOffset) ? verticalOffset : 0f;
+        float screenLeft = margin;
+        float screenRight = screenWidth - margin;
+        float screenTop = margin;
+        float screenBottom = screenHeight - margin;
+        if (bandBottom - bandTop < rows.BarHeight) return Hidden(width, height);
+
+        // The reticle keep-out square, measured from the screen centre - not from a configured band line.
+        float half = ReticleSafeHalfPixels * scale;
+        float reticleLeft = screenWidth * 0.5f - half;
+        float reticleRight = screenWidth * 0.5f + half;
+        float reticleTop = screenHeight * 0.5f - half;
+        float reticleBottom = screenHeight * 0.5f + half;
+
+        BlockPlacement above;
+        bool aboveFits = TryAbovePlace(target, width, height, rows, screenWidth, screenHeight, screenTop, screenBottom,
+            bandTop, bandBottom, clearance, offset, reticleLeft, reticleTop, reticleRight, reticleBottom,
+            previous == BarPlacement.Above, deadband, out above);
+        // Back to the top as soon as the top has room again: a side placement is a fallback, never a permanent seat.
+        if (aboveFits) return above;
+
+        BlockPlacement right = default, left = default;
+        bool rightFits = target.Trusted && TrySidePlace(target, width, height, rows, screenWidth, screenHeight,
+            screenLeft, screenRight, screenTop, screenBottom, bandTop, bandBottom, sideGap, offset,
+            reticleLeft, reticleTop, reticleRight, reticleBottom, true, out right);
+        bool leftFits = target.Trusted && TrySidePlace(target, width, height, rows, screenWidth, screenHeight,
+            screenLeft, screenRight, screenTop, screenBottom, bandTop, bandBottom, sideGap, offset,
+            reticleLeft, reticleTop, reticleRight, reticleBottom, false, out left);
+        if (previous == BarPlacement.Right && rightFits) return right;
+        if (previous == BarPlacement.Left && leftFits) return left;
+        if (rightFits && leftFits) return right;
+        if (rightFits) return right;
+        if (leftFits) return left;
+        return Hidden(width, height);
+    }
+
+    private static BlockPlacement Hidden(float width, float height)
+        => new BlockPlacement(BarPlacement.Hidden, 0f, 0f, width, height);
+
+    // Above: the column's BOTTOM keeps the clearance over the silhouette top, the BAR row stays inside the configured
+    // band, and the WHOLE column stays out of the reticle square. Every bound is re-checked on the FINAL rect, so no
+    // vertical offset and no leftover state can slide it onto the monster or onto the crosshair.
+    private static bool TryAbovePlace(ScreenBox target, float width, float height, BarRows rows, int screenWidth,
+        int screenHeight, float screenTop, float screenBottom, float bandTop, float bandBottom, float clearance,
+        float offset, float reticleLeft, float reticleTop, float reticleRight, float reticleBottom,
+        bool previousWasAbove, float deadband, out BlockPlacement placement)
+    {
+        placement = default;
+        // Hard bound: the bottom may never come closer than the clearance to the silhouette top, so a POSITIVE offset can
+        // only move the column down to this line, never past it.
+        float hardUpper = target.Top - clearance - height;
+        float floor = Math.Max(screenTop, bandTop - rows.BarY);
+        float ceiling = Math.Min(hardUpper, bandBottom - rows.BarY - rows.BarHeight);
+        // A column that is already above keeps its seat within a 4 px deadband of the band edge; beyond that it is a real
+        // miss and the job goes to a side placement. The deadband may loosen the BAND edge by up to 4 px - never the
+        // clearance bound: `hardUpper` is the line above which the column is provably off the monster.
+        float allowedFloor = previousWasAbove ? Math.Max(screenTop, floor - deadband) : floor;
+        float allowedCeiling = previousWasAbove ? Math.Min(hardUpper, ceiling + deadband) : ceiling;
+        if (allowedCeiling < allowedFloor) return false;
+        float left = AnchorX(target.CenterX, width, screenWidth, screenHeight) - width * 0.5f;
+        if (left < 0f || left + width > screenWidth) return false;
+        float top = target.Top - clearance - height + offset;
+        if (top > allowedCeiling) top = allowedCeiling;
+        if (top < allowedFloor) top = allowedFloor;
+        if (AcceptsAbove(left, top, width, height, target, screenTop, screenBottom, hardUpper, reticleLeft, reticleTop,
+                reticleRight, reticleBottom))
+        {
+            placement = new BlockPlacement(BarPlacement.Above, left, top, width, height);
+            return true;
+        }
+        // The reticle can still be in the way (a low target pushes the health and stagger rows onto the crosshair): lift
+        // the WHOLE column above the keep-out square and validate every bound again, this time without the deadband.
+        top = FitBelowEdge(reticleTop, height);
+        if (top < floor) return false;
+        if (!AcceptsAbove(left, top, width, height, target, screenTop, screenBottom, hardUpper, reticleLeft, reticleTop,
+                reticleRight, reticleBottom)) return false;
+        placement = new BlockPlacement(BarPlacement.Above, left, top, width, height);
+        return true;
+    }
+
+    // At fractional UI scales, subtracting the row height then adding it back may cross the edge by one ULP.
+    private static float FitBelowEdge(float edge, float height)
+    {
+        float top = edge - height;
+        return top + height > edge ? MathF.BitDecrement(top) : top;
+    }
+
+    private static bool AcceptsAbove(float left, float top, float width, float height, ScreenBox target,
+        float screenTop, float screenBottom, float hardUpper, float reticleLeft, float reticleTop,
+        float reticleRight, float reticleBottom)
+    {
+        if (top < screenTop) return false;
+        if (top + height > screenBottom) return false;
+        if (top > hardUpper + 0.01f) return false;
+        if (RectsOverlap(left, top, left + width, top + height, target.Left, target.Top, target.Right, target.Bottom))
+            return false;
+        return !RectsOverlap(left, top, left + width, top + height, reticleLeft, reticleTop, reticleRight, reticleBottom);
+    }
+
+    // Beside the silhouette: x starts at the CONTOUR edge plus the gap, the bar row stays inside the configured band, and
+    // the column dodges the reticle vertically (centred first, then above / below the keep-out square).
+    private static bool TrySidePlace(ScreenBox target, float width, float height, BarRows rows, int screenWidth,
+        int screenHeight, float screenLeft, float screenRight, float screenTop, float screenBottom, float bandTop,
+        float bandBottom, float sideGap, float offset, float reticleLeft, float reticleTop, float reticleRight,
+        float reticleBottom, bool right, out BlockPlacement placement)
+    {
+        placement = default;
+        float left = right ? target.Right + sideGap : target.Left - sideGap - width;
+        if (left < screenLeft || left + width > screenRight) return false;
+        float floor = Math.Max(screenTop, bandTop - rows.BarY);
+        float ceiling = Math.Min(screenBottom - height, bandBottom - rows.BarY - rows.BarHeight);
+        if (ceiling < floor) return false;
+        float centred = target.Top + target.Height * 0.5f - height * 0.5f + offset;
+        float aboveReticle = FitBelowEdge(reticleTop, height);
+        float belowReticle = reticleBottom;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            float candidate = attempt == 0 ? centred : (attempt == 1 ? aboveReticle : belowReticle);
+            if (candidate > ceiling) candidate = ceiling;
+            if (candidate < floor) candidate = floor;
+            if (RectsOverlap(left, candidate, left + width, candidate + height, target.Left, target.Top, target.Right,
+                target.Bottom)) continue;
+            if (RectsOverlap(left, candidate, left + width, candidate + height, reticleLeft, reticleTop, reticleRight,
+                reticleBottom)) continue;
+            placement = new BlockPlacement(right ? BarPlacement.Right : BarPlacement.Left, left, candidate, width, height);
+            return true;
+        }
+        return false;
+    }
+
+    // Centred row: the caller owns the axis, and the clamp inside the screen margins is shared with every other row so a
+    // wide row can never push itself off the edge while the rest of the column stays centred.
+    internal static float CenterRowX(float axisX, float rowWidth, int screenWidth, int screenHeight)
+    {
+        float w = Positive(rowWidth);
+        float axis = KillPolicy.IsFinite(axisX) ? axisX : screenWidth * 0.5f;
+        return StaggerRowLeft(axis - w * 0.5f, w, screenWidth, screenHeight);
+    }
+
+    internal static void CenterHeader(float axis, float nameWidth, float healthWidth, float spacing,
+        int screenWidth, int screenHeight, out float nameX, out float healthX)
+    {
+        float width = JoinedWidth(nameWidth, healthWidth, spacing);
+        nameX = CenterRowX(axis, width, screenWidth, screenHeight);
+        healthX = nameX + (width - Positive(healthWidth));
+    }
+
+    // One decimal place, invariant and independent of the locale: 12.34 m prints "12.3 m". A non-finite or negative
+    // distance has no number at all, so the caller omits the row instead of printing a fake 0.
+    internal static string DistanceText(int decimetres)
+    {
+        if (decimetres < 0) return NoDistanceText;
+        if (decimetres > 99999) decimetres = 99999;
+        return (decimetres / 10f).ToString("0.0", CultureInfo.InvariantCulture) + " m";
+    }
+
+    internal static int DistanceDecimetres(float metres)
+    {
+        if (!KillPolicy.IsFinite(metres) || metres < 0f) return -1;
+        float dm = metres * 10f;
+        if (dm > 99999f) return 99999;
+        return (int)Math.Floor(dm + 0.5f);
+    }
+
+    internal static string DeathSuffix(string language) => KillPolicy.IsChinese(language) ? "已击杀" : "Killed";
+
+    internal static string DeathName(string name, string language)
+    {
+        string suffix = DeathSuffix(language);
+        string body = name ?? string.Empty;
+        return body.Length == 0 ? suffix : body + " " + suffix;
+    }
+
+    // 1 while the frozen kill frame is held, then a linear fade to exactly 0. Nothing lingers afterwards.
+    // 1 while the frozen kill frame is held, then a linear fade that reaches exactly 0 at the end of the fade (the
+    // epsilon only absorbs float rounding of 0.30 + 0.15, it never shortens the hold).
+    internal static float DeathAlpha(float sinceDeath)
+    {
+        if (!KillPolicy.IsFinite(sinceDeath) || sinceDeath < 0f) return 0f;
+        if (sinceDeath <= DeathHoldSeconds) return 1f;
+        if (sinceDeath >= DeathHoldSeconds + DeathFadeSeconds - 0.0001f) return 0f;
+        float u = (sinceDeath - DeathHoldSeconds) / DeathFadeSeconds;
+        return u >= 1f ? 0f : 1f - u;
+    }
+
+    internal static bool DeathFinished(float sinceDeath)
+        => !KillPolicy.IsFinite(sinceDeath) || sinceDeath >= DeathHoldSeconds + DeathFadeSeconds;
+
+    // The compact row: one value per item, joined by a single separator, and an omitted item contributes nothing at all
+    // (no leading, trailing or doubled separator).
+    internal static string StaggerJoin(string limbs, string torso, string normal)
+    {
+        string a = limbs ?? string.Empty;
+        string b = torso ?? string.Empty;
+        string c = normal ?? string.Empty;
+        if (a.Length == 0) return b.Length == 0 ? c : (c.Length == 0 ? b : b + StaggerSeparator + c);
+        if (b.Length == 0) return c.Length == 0 ? a : a + StaggerSeparator + c;
+        if (c.Length == 0) return a + StaggerSeparator + b;
+        return a + StaggerSeparator + b + StaggerSeparator + c;
+    }
+
+    private static float Positive(float value) => KillPolicy.IsFinite(value) && value > 0f ? value : 0f;
 }

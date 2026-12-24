@@ -239,6 +239,42 @@ internal sealed class KillLedger
         => identity != 0 && identity != activeRootPointer;
 }
 
+internal enum GearOrigin { Unknown, Primary, Special, Melee, Sentry, Mine, Tool, Fire, Push }
+
+internal readonly struct GearCredit
+{
+    internal readonly GearOrigin Origin;
+    internal readonly string Name;
+    internal readonly GearNameText StyledName;
+    internal readonly uint GearChecksum;
+    internal readonly string IconKey;
+    internal readonly string IconPath;
+    internal GearCredit(GearOrigin origin, string name = null, uint gearChecksum = 0u, string iconPath = null)
+    {
+        Origin = origin;
+        StyledName = GearNameText.Parse(name);
+        Name = StyledName?.Plain ?? Clean(name);
+        GearChecksum = gearChecksum;
+        IconKey = GearIconPolicy.IconKey(gearChecksum);
+        IconPath = GearIconPolicy.CleanPath(iconPath);
+    }
+
+    internal static string Clean(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+        string value = text.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ').Replace('\u2028', ' ').Replace('\u2029', ' ').Trim();
+        return value.Length <= 128 ? value : value.Substring(0, char.IsHighSurrogate(value[126]) ? 126 : 127) + "…";
+    }
+}
+
+// Identity belongs to one credited life. Never retain a Unity object on a card.
+internal sealed class KillEvidence
+{
+    internal readonly GearCredit Source;
+    internal readonly bool Weak;
+    internal KillEvidence(GearCredit source, bool weak) { Source = source; Weak = weak; }
+}
+
 internal sealed class KillCard
 {
     internal readonly KillKind Kind;
@@ -263,10 +299,18 @@ internal sealed class KillCard
     // the icon already showed the kill.
     internal readonly int IconToken;
     internal readonly float IconExpiresAt;
+    internal readonly GearCredit Source;
+    internal readonly bool Estimated;
+    internal readonly KillEvidence Ticket;
+    internal bool LayoutLogged;
+    // Owned by the queue entry, never by an enemy or a process-wide name cache.
+    internal (int Revision, float Limit, KillCard Card) Presentation = default;
+    internal (bool Chinese, string Text) Title = default;
 
     internal KillCard(KillKind kind, KillTier tier, string enemyName, float distanceMeters, float healthMax, float createdAt,
         float maxDistance = KillDefaults.MaxDistance, uint enemyDataId = 0, KillFlight flight = KillFlight.None,
-        int iconToken = 0, float iconExpiresAt = 0f)
+        int iconToken = 0, float iconExpiresAt = 0f, GearCredit source = default,
+        bool estimated = false, KillEvidence ticket = null)
     {
         Kind = kind;
         Tier = tier;
@@ -281,6 +325,9 @@ internal sealed class KillCard
         HealthMax = healthMax;
         IconToken = iconToken;
         IconExpiresAt = iconExpiresAt;
+        Source = source;
+        Estimated = estimated;
+        Ticket = ticket;
     }
 
     // Copy with a re-resolved name/ceiling. Used while drawing so a language/name-table/distance
@@ -288,7 +335,12 @@ internal sealed class KillCard
     // presents it) is preserved, so a re-drawn card can never lose its fallback link.
     internal KillCard WithPresentation(string displayName, float maxDistance)
         => new KillCard(Kind, Tier, displayName, DistanceMeters, HealthMax, CreatedAt, maxDistance, EnemyDataId, Flight,
-            IconToken, IconExpiresAt);
+            IconToken, IconExpiresAt, Source, Estimated, Ticket);
+
+    internal KillCard ReplaceEstimate(KillCard earlier)
+        => new KillCard(Kind, Tier, RawName ?? EnemyName, DistanceMeters, HealthMax, earlier.CreatedAt,
+            KillDefaults.MaxDistance, EnemyDataId, Flight, IconToken, IconExpiresAt,
+            Source.Origin == GearOrigin.Unknown ? earlier.Source : Source) { LayoutLogged = earlier.LayoutLogged };
 }
 
 internal readonly struct VisibleKillCard
@@ -342,17 +394,31 @@ internal sealed class KillCardQueue
     {
         if (card == null || capacity <= 0 || !KillPolicy.IsFinite(now)) return false;
         Trim(now, lifetime, fadeSeconds);
+        if (!card.Estimated && card.Ticket != null)
+        {
+            for (int i = 0; i < _cards.Count; i++)
+            {
+                KillCard previous = _cards[i];
+                if (!previous.Estimated || !ReferenceEquals(previous.Ticket, card.Ticket)) continue;
+                _cards[i] = card.ReplaceEstimate(previous);
+                return true;
+            }
+            // An already evicted, expired or suppressed estimate must not replay as another kill.
+            return false;
+        }
         while (_cards.Count >= capacity) _cards.RemoveAt(0);
         _cards.Add(card);
         return true;
     }
 
-    internal VisibleKillCard[] Snapshot(float now, float lifetime, float fadeSeconds, int capacity)
+    internal VisibleKillCard[] Snapshot(float now, float lifetime, float fadeSeconds, int capacity, VisibleKillCard[] buffer = null)
     {
         if (!KillPolicy.IsFinite(now)) return Array.Empty<VisibleKillCard>();
         Trim(now, lifetime, fadeSeconds);
         int start = Math.Max(0, _cards.Count - Math.Max(0, capacity));
-        var result = new VisibleKillCard[_cards.Count - start];
+        if (start == _cards.Count) return Array.Empty<VisibleKillCard>();
+        int count = _cards.Count - start;
+        var result = buffer?.Length == count ? buffer : new VisibleKillCard[count];
         for (int i = start; i < _cards.Count; i++)
         {
             KillCard card = _cards[i];
@@ -361,6 +427,12 @@ internal sealed class KillCardQueue
             result[i - start] = new VisibleKillCard(card, KillCardPolicy.Alpha(now, expires, fadeSeconds, lifetime));
         }
         return result;
+    }
+
+    internal void RemoveEstimate(KillEvidence ticket)
+    {
+        for (int i = _cards.Count - 1; i >= 0; i--)
+            if (_cards[i].Estimated && ReferenceEquals(_cards[i].Ticket, ticket)) _cards.RemoveAt(i);
     }
 
     internal void Clear() => _cards.Clear();

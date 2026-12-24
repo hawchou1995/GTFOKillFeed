@@ -184,8 +184,8 @@ if ($cardConstructors.Count -ne 1) {
     Fail "KillCard must keep exactly one constructor so no path can silently drop the icon identity; found $($cardConstructors.Count)"
 }
 $ctorNames = ($cardConstructors[0].Parameters | ForEach-Object { $_.Name }) -join ','
-if ($ctorNames -notmatch 'iconToken,iconExpiresAt$') {
-    Fail "KillCard..ctor must end with (iconToken, iconExpiresAt); found $ctorNames"
+if ($ctorNames -notmatch 'iconToken,iconExpiresAt,source,estimated,ticket$') {
+    Fail "KillCard..ctor must keep iconToken,iconExpiresAt and carry source,estimated,ticket; found $ctorNames"
 }
 $completeInstructions = @((Get-Method $tracker 'Complete').Body.Instructions)
 # Finding 3 (FIXED in 1.2.18): the head-icon snapshot must be inside a real branch on Plugin.KillIconHeadEnabled, so
@@ -558,6 +558,60 @@ Assert-Min $cardHeight 'KillIconPolicy::BadgeGap' 1 'CardHeight must reserve the
 $drawCardBody = Get-Text (Get-Method $killHud 'DrawCard')
 Assert-Min $drawCardBody 'KillIconPolicy::BadgeGap' 1 'DrawCard must place the badge BELOW the icon box, like the head-top path'
 Assert-Count $drawCardBody 'iconRect.yMax - iconSize' 0 'the card badge must not be drawn inside the icon box any more'
+$confirmCard = Get-Text (Get-Method $tracker 'ConfirmClientDeath')
+Assert-Min $confirmCard 'KillCounterTotals::ConfirmClientDeath' 1 'An estimate must require a counter verdict'
+Assert-Min $confirmCard 'KillTracker::QueueEstimate' 1 'An accepted client kill must reach its card'
+$estimatedCard = Get-Text (Get-Method $tracker 'QueueEstimate')
+Assert-Min $estimatedCard 'KillEvidence::Source' 1 'Estimated card must use the saved hit source'
+Assert-Min $estimatedCard 'KillTracker::QueueCard' 1 'Confirmed estimates must use the same queue'
+Assert-Count $estimatedCard 'HitSound::OnLocalKill|KillTracker::SnapshotKillIcon' 0 'No exact effects for an estimated card'
+Assert-Min (Get-Text (Get-Method $tracker 'QueueCard')) 'KillCardQueue::Enqueue' 1 'Card must enqueue'
+Assert-Min $drawCardBody 'KillHud::GearLine' 1 'Second line must carry the equipment name'
+$gearLine = Get-Text (Get-Method $killHud 'GearLine')
+Assert-Count $gearLine 'GearCredit::Name' 1 'The equipment line must use the credited name'
+Assert-Count $gearLine 'GearCredit::(Label|Origin)|System.String::Concat|System.String::Format' 0 'Never prefix the equipment line with a category or separator'
+Assert-Min $drawCardBody 'KillHud::DrawGear' 1 'Equipment names must use the colour-aware draw path'
+$gearName = Get-Text (Get-Method (Get-Type 'CardAttribution') 'Name')
+Assert-Min $gearName '::get_ArchetypeName' 1 'Equipment must read the local archetype used by CombatPanel'
+Assert-Min $gearName '::get_PublicName' 1 'Equipment must read the public label fallback'
+Assert-Count $gearName 'GearNameText::DisplayName' 1 'Model names must go through the local display-name resolver'
+Assert-Min (Get-Text (Get-Method (Get-Type 'CardAttribution') 'Capture')) 'CardAttribution::(Name|Credit)' 1 'Credited events must resolve a local label'
+Assert-Min (Get-Text (Get-Method (Get-Type 'CardAttribution') 'Credit')) 'CardAttribution::Name' 1 'The capture credit helper must resolve the local label through Name'
+Assert-Min $drawCards 'KillCard::LayoutLogged' 1 'Repeat repaints must not consume the layout log budget'
+$gearPaint = Get-Text (Get-Method $killHud 'DrawGear')
+Assert-Min $gearPaint 'GearCredit::StyledName' 1 'Equipment colours must come from the parsed name'
+Assert-Min $gearPaint 'KillHud::RunColor' 1 'The equipment colour must reach the renderer'
+# Check the compiled method set, including private compiler-generated local functions. HideFromIl2Cpp
+# on an enclosing method does not propagate to the methods emitted for its captured locals.
+$hiddenAttribute = 'Il2CppInterop.Runtime.Attributes.HideFromIl2CppAttribute'
+foreach ($component in @('KillHud', 'HitMarkerHud', 'CorpseVisualLease')) {
+    $type = Get-Type $component
+    $exposed = @($type.Methods | Where-Object {
+        -not $_.IsStatic -and -not $_.IsConstructor -and $_.Name -ne 'Finalize' -and
+            -not ($_.CustomAttributes | Where-Object { $_.AttributeType.FullName -eq $hiddenAttribute })
+    })
+    foreach ($method in $exposed) {
+        $signature = @($method.ReturnType) + @($method.Parameters | ForEach-Object { $_.ParameterType })
+        foreach ($part in $signature) {
+            if ($part.IsByReference -and $part.GetElementType().Scope -eq $assembly.MainModule) {
+                Fail "Managed byref in injected method $($method.FullName)"
+            }
+        }
+    }
+    $callbacks = if ($component -eq 'CorpseVisualLease') { @('OnDisable') } else { @('Update','OnGUI') }
+    foreach ($callback in $callbacks) {
+        $matchesCallback = @($exposed | Where-Object { $_.Name -ceq $callback -and $_.Parameters.Count -eq 0 -and $_.ReturnType.FullName -eq 'System.Void' })
+        if ($matchesCallback.Count -ne 1) { Fail "Missing Unity callback $component.$callback" }
+    }
+    if ($component -eq 'KillHud' -and $exposed.Count -ne 2) {
+        Fail "KillHud must expose only Update and OnGUI. Found $($exposed.Name -join ', ')"
+    }
+}
+Assert-Count $gearPaint 'KillHud::PaintGearRun' 2 'Both the gear name and the badge must use the managed run painter'
+Assert-Min (Get-Text (Get-Method $killHud 'PaintGearRun')) 'KillHud::Label' 1 'PaintGearRun must draw the visible run'
+Write-Host 'HUD_INJECTION_IL=PASS;KillHud=Update,OnGUI;components=3;managed-byrefs=0'
+Assert-Min $drawCards 'KillHud::DrawScore' 1 'Score appears underneath the card stack'
+Assert-Min (Get-Text (Get-Method (Get-Type 'KillCounterHud') 'Draw')) 'KillCounterTotals::Score' 1 'Counter needs the expedition score'
 
 # I2: the badge size is pixel-proportional; it must not run through the 26-76 px Size() clamp again.
 $pixelSize = Get-Text (Get-Method $policy 'PixelSize')

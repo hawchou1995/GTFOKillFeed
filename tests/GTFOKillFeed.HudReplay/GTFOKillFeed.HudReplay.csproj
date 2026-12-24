@@ -2,11 +2,15 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType><TargetFramework>net6.0</TargetFramework><LangVersion>10.0</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings><Nullable>disable</Nullable>
-    <CounterHudSource Condition="'$(CounterHudSource)' == ''">../../KillCounterHud.cs</CounterHudSource>
+    <CounterHudSource Condition="'$(CounterHudSource)' == ''">../../src/HawChow.GTFOKillFeed/KillCounterHud.cs</CounterHudSource>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(CounterHudSource)" Link="KillCounterHud.cs" />
-    <Compile Include="../../KillCounterPolicy.cs" Link="KillCounterPolicy.cs" />
-    <Compile Include="../../KillCounterAnchorPolicy.cs" Link="KillCounterAnchorPolicy.cs" />
+    <Compile Include="../../src/HawChow.GTFOKillFeed/KillCounterPolicy.cs" Link="KillCounterPolicy.cs" />
+    <Compile Include="../../src/HawChow.GTFOKillFeed/KillPolicy.cs" Link="KillPolicy.cs" />
+    <Compile Include="../../src/HawChow.GTFOKillFeed/GearNameText.cs" Link="GearNameText.cs" />
+    <Compile Include="../../src/HawChow.GTFOKillFeed/GearIconPolicy.cs" Link="GearIconPolicy.cs" />
+    <Compile Include="../../src/HawChow.GTFOKillFeed/RoundScore.cs" Link="RoundScore.cs" />
+    <Compile Include="../../src/HawChow.GTFOKillFeed/KillCounterAnchorPolicy.cs" Link="KillCounterAnchorPolicy.cs" />
   </ItemGroup>
 </Project>

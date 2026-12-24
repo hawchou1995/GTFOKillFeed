@@ -1,10 +1,10 @@
 {
   "name": "KillFeed",
-  "version_number": "1.2.36",
+  "version_number": "1.2.50",
   "website_url": "https://qingju.me",
-  "description": "GTFO 本地击杀反馈、三档击杀计数、伤害数字、敌人血条与尸体反馈。联机敌人血条依赖 DamageSync。",
+  "description": "KillFeed 1.2.50 提供 GTFO 本地击杀反馈、三档击杀计数、伤害数字、敌人血条与布娃娃击飞。击杀卡片显示致死装备 icon 与装备名，F9 预览同样读取当前装备 icon，距离/生命保持显示；敌人血量优先读取可选前置 HawCore 的 Host 数据，缺失或过期时回退本地血量；不再硬依赖 DamageSync；安装并启用 HawCore 时全部配置统一迁入全局 KillFeed.cfg（[模组管理] 启用模组 总开关），否则回退按档位配置；优化首次绘制的卡片与血条样式准备，减少单帧耗时。",
   "dependencies": [
     "BepInEx-BepInExPack_GTFO-3.2.3",
-    "randomuserhi-DamageSync-0.0.7"
+    "HawChow-HawCore-1.0.0"
   ]
 }

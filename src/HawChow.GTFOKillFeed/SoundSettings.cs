@@ -16,7 +16,12 @@ internal readonly struct SoundSettings
 
 	internal readonly float KillVolume;
 
-	internal SoundSettings(bool master, float masterGain, bool hitEnabled, bool killEnabled, float hitVolume, float killVolume)
+	// The player's global switch (HawCore 模组管理/启用模组, or General/Enabled without HawCore).
+	// Kept apart from the legacy HitSound/Enabled master so turning it off and on again never
+	// erases the per-channel switches or volumes the player configured.
+	internal readonly bool MasterGate;
+
+	internal SoundSettings(bool master, float masterGain, bool hitEnabled, bool killEnabled, float hitVolume, float killVolume, bool masterGate = true)
 	{
 		Master = master;
 		MasterGain = masterGain;
@@ -24,11 +29,17 @@ internal readonly struct SoundSettings
 		KillEnabled = killEnabled;
 		HitVolume = hitVolume;
 		KillVolume = killVolume;
+		MasterGate = masterGate;
 	}
 
-	internal bool HitPlays => Master && HitEnabled && HitVolume > 0f;
+	internal SoundSettings WithMaster(bool master)
+	{
+		return new SoundSettings(master, MasterGain, HitEnabled, KillEnabled, HitVolume, KillVolume, true);
+	}
 
-	internal bool KillPlays => Master && KillEnabled && KillVolume > 0f;
+	internal bool HitPlays => MasterGate && Master && HitEnabled && HitVolume > 0f;
+
+	internal bool KillPlays => MasterGate && Master && KillEnabled && KillVolume > 0f;
 
 	internal bool AnyPlays => HitPlays || KillPlays;
 

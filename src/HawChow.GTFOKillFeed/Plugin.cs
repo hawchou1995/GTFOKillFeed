@@ -7,13 +7,16 @@ using HarmonyLib;
 using Il2CppInterop.Runtime.Injection;
 using UnityEngine;
 using System.IO;
+using System.Reflection;
 
 namespace HawChow.GTFOKillFeed;
 
 [BepInPlugin(PluginInfo.Guid, PluginInfo.Name, PluginInfo.Version)]
+[BepInDependency("HawChow.HawCore", BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class Plugin : BasePlugin
 {
     internal static Plugin Instance;
+    internal static bool DamageSyncLoaded;
     internal static SoundConfigPlan SoundConfig;
     internal static SoundConfigBinding SoundBinding;
     internal static ConfigEntry<bool> Enabled;
@@ -47,6 +50,7 @@ public sealed class Plugin : BasePlugin
     internal static ConfigEntry<bool> HitMarkerEnabled;
     internal static ConfigEntry<bool> HitMarkerHitEnabled, HitMarkerKillEnabled;
     internal static ConfigEntry<string> HitMarkerNormalColor, HitMarkerWeakspotColor, HitMarkerArmorColor, HitMarkerKillColor;
+    internal static ConfigEntry<string> HitMarkerHitAnimation, HitMarkerKillAnimation;
     internal static ConfigEntry<string> KillIconDisplay, KillIconFlyerColor, KillIconArmorFlyerColor;
     internal static ConfigEntry<bool> KillCardEnabled, KillIconHeadEnabled;
     internal static ConfigEntry<float> KillIconHeadOpacity;
@@ -71,15 +75,18 @@ public sealed class Plugin : BasePlugin
     public override void Load()
     {
         Instance = this;
+        KillGlobalSettings.Initialize(Config, RedirectConfig, message => Log?.LogInfo(message), message => Log?.LogWarning(message));
         // The sound-config scan and the legacy view-config read MUST run before the first Bind:
         // BepInEx writes a missing key's default straight to disk, which would make a legacy cfg
         // look like one that already chose the new keys.
         KillViewConfigFile viewConfig = KillViewConfigFile.Read(Config.ConfigFilePath);
         SoundConfig = ScanSoundConfig();
-        Enabled = Config.Bind("General", "Enabled", KillDefaults.Enabled, "总开关：控制本地玩家的击杀反馈（击杀卡片或头顶击杀图标）。默认 true；关闭后不绘制任何击杀反馈，也不播放击杀音效。保存即热重载。");
+        Enabled = KillGlobalSettings.HawCoreActive
+            ? Config.Bind("模组管理", "启用模组", KillGlobalSettings.LegacyEnabled, "总开关：控制本地玩家的击杀反馈（击杀卡片或头顶击杀图标）。由 HawCore 的[模组管理]统一管理，首次沿用旧版 General/Enabled 的值；关闭后不绘制任何击杀反馈，也不播放击杀音效。保存即热重载。")
+            : Config.Bind("General", "Enabled", KillDefaults.Enabled, "总开关：控制本地玩家的击杀反馈（击杀卡片或头顶击杀图标）。默认 true；关闭后不绘制任何击杀反馈，也不播放击杀音效。保存即热重载。");
         Language = Config.Bind("General", "Language", "zh", "卡片文案语言，默认 zh（中文）。敌人名称仍使用 Hikaria 默认表加自定义覆盖，不受此处影响。保存即热重载。");
-        KillCounterEnabled = Config.Bind("KillCounter", "Enabled", true, "在本机玩家血条下方右对齐显示三档击杀图标与本次远征击杀数。默认 true；关闭只隐藏计数，仍记录已确认的本机击杀，离开远征清零。保存即热重载。");
-        ShowEnemyHealth = Config.Bind("Card", "ShowEnemyMaxHealth", true, "在击杀卡片上显示敌人最大生命值。默认 true；关闭后卡片只显示距离与名称，不显示血量。保存即热重载。");
+        KillCounterEnabled = Config.Bind("KillCounter", "Enabled", true, "在本机玩家血条下方从左至右显示本局分数和三档击杀数。~ 表示含客机估算。关闭只隐藏统计，离开远征清零。保存即热重载。");
+        ShowEnemyHealth = Config.Bind("Card", "ShowEnemyMaxHealth", true, "在击杀卡片第二行右侧显示敌人最大生命值。关闭时保留装备名称。保存即热重载。");
         ShowDistance = Config.Bind("Card", "ShowDistance", true, "显示本地玩家在击杀瞬间与敌人的距离。默认 true。保存即热重载。");
         ShowDamageNumbers = Config.Bind("DamageNumbers", "Enabled", true, "显示本地造成的护甲、普通与弱点伤害数字。默认 true；关闭后不绘制任何伤害数字，棱彩与档位效果也一并停止。保存即热重载。");
         ShowShotgunDamageNumbers = Config.Bind("DamageNumbers", "ShowShotgunDamageNumbers", true, "在 DamageNumbers/Enabled 开启时单独控制霰弹枪伤害数字。默认 true；关闭只影响霰弹枪，其余武器照常显示。保存即热重载。");
@@ -103,24 +110,24 @@ public sealed class Plugin : BasePlugin
         BackgroundOpacity = Config.Bind("Layout", "BackgroundOpacity", FeedbackPolicy.DefaultPanelOpacity, "击杀卡片底板的不透明度：0（默认）= 完全透明，只画图标与文字；0.9 = 接近实心。夹取 0–0.9，文字自身对比度不受影响。保存即热重载。");
         ToggleKey = Config.Bind("Input", "ToggleKey", KeyCode.F7, "显示/隐藏击杀反馈（头顶图标或卡片）、焦点血条与倒地队友标记的按键。默认 F7；写 None 关闭该按键。");
         PreviewKey = Config.Bind("Input", "PreviewKey", KeyCode.F9, "生成预览的按键：三类伤害数字、两类击杀卡片，以及九宫格「档位 × 飞行」头顶图标。默认 F9；写 None 关闭预览。");
-        EnemyBarEnabled = Config.Bind("EnemyBar", "Enabled", true, "在准星聚焦的敌人上方显示一条细血条。默认 true。与击杀卡片共用 F7 显隐。保存即热重载。");
+        EnemyBarEnabled = Config.Bind("EnemyBar", "Enabled", true, "在准星聚焦的敌人上方显示一条细血条。敌人被击杀后血条冻结最后一帧，先保持 0.30 秒，再用 0.15 秒淡出。默认 true。与击杀卡片共用 F7 显隐。保存即热重载。");
         EnemyBarMaxDistance = Config.Bind("EnemyBar", "MaxDistance", BarPolicy.DefaultMaxDistance, "超过该距离（米）的聚焦敌人不再显示血条。默认 60，夹取 5–300。保存即热重载。");
-        EnemyBarAnchor = Config.Bind("EnemyBar", "Anchor", "Head", "血条位置。Head（默认）把血条锚在敌人头顶并随目标移动；Screen 把它固定在配置好的屏幕上方区域。非法值回落 Head。保存即热重载。");
-        EnemyBarHeadOffset = Config.Bind("EnemyBar", "HeadOffsetMetres", BarPolicy.DefaultHeadOffsetMetres, "Head 模式下在模型顶端之上、内置余量之外再加的米数。默认 0.3，夹取 0–2。头顶击杀图标会再叠加这一值以保持间隙。保存即热重载。");
-        EnemyBarScreenAnchor = Config.Bind("EnemyBar", "ScreenAnchorFraction", BarPolicy.DefaultScreenAnchorFraction, "Screen 模式下血条的垂直位置，按屏幕高度从顶部起算的比例。默认 0.18，夹取 0.05–0.95。保存即热重载。");
-        EnemyBarVerticalOffset = Config.Bind("EnemyBar", "VerticalOffset", BarPolicy.DefaultVerticalOffset, "血条锚点的像素微调，负值向上。默认 0，夹取 -400–400。保存即热重载。");
-        EnemyBarMinScreenFraction = Config.Bind("EnemyBar", "MinScreenFraction", BarPolicy.DefaultMinScreenFraction, "允许区域的顶边，按屏幕高度比例表示。默认 0.02。保存即热重载。");
-        EnemyBarMaxScreenFraction = Config.Bind("EnemyBar", "MaxScreenFraction", BarPolicy.DefaultMaxScreenFraction, "允许区域的底边，按屏幕高度比例表示；用于让血条避开准星与画面中心。默认 0.45。保存即热重载。");
-        EnemyBarWidth = Config.Bind("EnemyBar", "BarWidth", BarPolicy.DefaultWidth, "血条长度（1080p 像素），随分辨率缩放。默认 220，夹取 90–420。保存即热重载。");
+        EnemyBarAnchor = Config.Bind("EnemyBar", "Anchor", "Head", "血条位置。Head（默认）跟随目标头顶并随目标移动；Screen 把它固定在屏幕上方按 ScreenAnchorFraction 算出的高度，水平以目标在屏幕上的位置为中心。非法值回落 Head。保存即热重载。");
+        EnemyBarHeadOffset = Config.Bind("EnemyBar", "HeadOffsetMetres", BarPolicy.DefaultHeadOffsetMetres, "Head 模式下在模型顶端之上再抬高的米数，用于避让头顶。默认 0.12，夹取 0–2。保存即热重载。");
+        EnemyBarScreenAnchor = Config.Bind("EnemyBar", "ScreenAnchorFraction", BarPolicy.DefaultScreenAnchorFraction, "Screen 模式下的垂直位置，按屏幕高度从顶部起算的比例；水平以目标在屏幕上的位置为中心（目标在画面正中时即居中）。默认 0.30，夹取 0.05–0.95。保存即热重载。");
+        EnemyBarVerticalOffset = Config.Bind("EnemyBar", "VerticalOffset", BarPolicy.DefaultVerticalOffset, "血条锚点的像素微调，负值向上。默认 -8，夹取 -400–400。保存即热重载。");
+        EnemyBarMinScreenFraction = Config.Bind("EnemyBar", "MinScreenFraction", BarPolicy.DefaultMinScreenFraction, "允许区域的顶边，按屏幕高度比例表示。默认 0.10。保存即热重载。");
+        EnemyBarMaxScreenFraction = Config.Bind("EnemyBar", "MaxScreenFraction", BarPolicy.DefaultMaxScreenFraction, "允许区域的底边，按屏幕高度比例表示；用于让血条避开准星与画面中心。默认 0.46。保存即热重载。");
+        EnemyBarWidth = Config.Bind("EnemyBar", "BarWidth", BarPolicy.DefaultWidth, "血条长度（1080p 像素），随分辨率缩放。默认 200，夹取 90–420。保存即热重载。");
         EnemyBarHeight = Config.Bind("EnemyBar", "BarHeight", BarPolicy.DefaultHeight, "血条厚度（1080p 像素），随分辨率缩放。默认 5，夹取 2–16。保存即热重载。");
-        EnemyBarOpacity = Config.Bind("EnemyBar", "Opacity", BarPolicy.DefaultOpacity, "血条整体不透明度，范围 0.15–1。默认 0.85：清晰可读但不挡视野。颜色自带的 alpha 会再乘一次。保存即热重载。");
+        EnemyBarOpacity = Config.Bind("EnemyBar", "Opacity", BarPolicy.DefaultOpacity, "血条整体不透明度，范围 0.15–1。默认 0.55。颜色自带的 alpha 会再乘一次。保存即热重载。");
         EnemyBarShowName = Config.Bind("EnemyBar", "ShowName", true, "在血条旁显示敌人名称，取自与击杀卡片相同的名称表。默认 true。保存即热重载。");
         EnemyBarShowNumbers = Config.Bind("EnemyBar", "ShowNumbers", true, "在名称旁显示剩余/最大血量数值。默认 true。保存即热重载。");
         EnemyBarNumberSize = Config.Bind("EnemyBar", "NumberSize", BarPolicy.DefaultNumberSize, "标签字号（1080p 像素）。默认 12，夹取 8–22。保存即热重载。");
         EnemyBarYellowThresholdPercent = Config.Bind("EnemyBar", "YellowThresholdPercent", BarPolicy.DefaultYellowThresholdPercent, "生命百分比等于或低于该值时使用黄色填充，夹取 0–100。默认 66。保存即热重载。");
         EnemyBarRedThresholdPercent = Config.Bind("EnemyBar", "RedThresholdPercent", BarPolicy.DefaultRedThresholdPercent, "生命百分比等于或低于该值时使用红色填充，夹取 0 到黄色阈值之间。默认 33。保存即热重载。");
-        EnemyBarShowWeakspotPart = Config.Bind("EnemyBar", "ShowWeakspotPart", true, "在血条上方显示每个已确认的弱点部位及其当前伤害倍率。默认 true；关闭 ShowName 时这些标签一并隐藏。保存即热重载。");
-        EnemyBarShowStaggerLine = Config.Bind("EnemyBar", "ShowStaggerLine", true, "在血条下方用固定浅绿 #78DCA0 显示硬直行，每项只给一个理论最大阈值：[四肢：最大值][躯体：最大值][普通(阈值)：阈值]，并与怪物名称实际第一个字左端对齐（隐藏名称时对齐血条左边）。同组只取最大值：上限 40 与 60 的部位只显示 60，不显示区间、不显示最小值。部位来自伤害肢体自己的解剖枚举 CD_BodypartType（m_destruction.m_bodyPart）：上/下臂、上/下腿 → 四肢，胸/腹/胯 → 躯体；头、Unspecified 与未知/模组值不并入两组，绝不按数值大小、数组下标、怪物名或 ID 猜。四肢/躯体只读该组可确认的未毁可破部位的固定上限 m_healthMax（不读当前耐久 m_health，不写当前/上限）。普通硬直独立取 DamageUntilHitreact 本身（GameAssembly 0x137E570 已核实为同一单位下的绝对伤害预算；不乘 HealthMax、不减累计值）。数值按游戏真实值显示（往返一致，不四舍五入、不截断为固定上限），宽度由现有布局缩放/夹取。没有有效项就整项省略（不写“—”、不伪造 0、不写免疫），三项都没有时整行不绘制、不占位，换行按实际项数计算也不会留下空行。部位项必须有正向证据：只有游戏自带 HitreactOnLimbDestruction 为 Micro/Light/Heavy 时才显示；None、Unspecified、死亡类反应、未知/模组值与读取失败都省略这两项（省略不等于免疫）。切怪立刻按新目标重建、旧目标数字不会串用，目标丢失后该行随目标消失。名称隐藏、Head/Screen、边缘与 F7 均保持。独立开关，默认 true，热重载，不影响名称/弱点/结沫颜色与不透明度。");
+        EnemyBarShowWeakspotPart = Config.Bind("EnemyBar", "ShowWeakspotPart", true, "在血条下方与硬直同行显示每个已确认的弱点部位及其当前伤害倍率。默认 true；关闭 ShowName 时这些标签一并隐藏。保存即热重载。");
+        EnemyBarShowStaggerLine = Config.Bind("EnemyBar", "ShowStaggerLine", true, "在血条下方用固定浅绿 #78DCA0 显示四肢、躯体和阈值，与弱点或结沫同行。肢体与躯体两项各取该组未毁可破部位的固定上限 m_healthMax（不读当前剩余 m_health，不写当前值或区间）；普通一项取该敌人的 DamageUntilHitreact 本身。只显示有正向证据的部位，没有有效项就省略该项。独立开关，默认 true，保存即热重载，不影响名称、弱点、颜色与不透明度。");
         EnemyBarNameColor = Config.Bind("EnemyBar", "NameColor", "#E8ECEB", "敌人名称文字颜色，格式 #RRGGBB 或 #RRGGBBAA。默认 #E8ECEB，非法值回落默认。保存即热重载。");
         EnemyBarWeakspotColor = Config.Bind("EnemyBar", "WeakspotColor", "#EF4C4C", "弱点部位文字颜色，格式 #RRGGBB 或 #RRGGBBAA。默认红色 #EF4C4C，非法值回落默认。保存即热重载。");
         EnemyBarHealthTextColor = Config.Bind("EnemyBar", "HealthTextColor", "#E8ECEB", "血量数值文字颜色，格式 #RRGGBB 或 #RRGGBBAA。默认 #E8ECEB，非法值回落默认。保存即热重载。");
@@ -133,7 +140,7 @@ public sealed class Plugin : BasePlugin
         EnemyBarLogFocus = Config.Bind("EnemyBar", "LogFocus", false, "记录焦点被接受或拒绝的原因，用于排查改过的敌人为何一直不显示血条。默认 false（不输出）；开启后每个原因有独立输出上限。保存即热重载。");
         CorpseExplosionFx = Config.Bind("Corpse", "ExplosionFx", false, "播放游戏原生的 FXC_FlyerDeath 尸体爆裂特效及其爆裂音效。默认 false（关闭）：击飞、断肢、碎块、隐藏租约回收与死亡统计都不受影响。热关闭时会同时清空待播的合并音效。保存即热重载。");
         CorpseFade = Config.Bind("Corpse", "FadeEffect", true, "尸体被隐藏时用游戏原生 DecayEffect 在约 0.5 秒内溶解消失，而不是瞬间消失。默认 true：只驱动尸体自己身上、而且游戏已经武装好的那份原生 Decay 组件——只调用 Play(0.5f)，绝不调用 Initialize，要求它的 m_targetRenderer 仍然有效，并用 m_playing 确认真的开始。该组件缺失或不安全时，从游戏原生 Decay 池借用一具实例，并按游戏自己的方式武装它（Decay.Initialize 后回读 m_targetRenderer，确认它确实指向这具尸体的 renderer）才 Play；武装抛异常或绑定到别的 renderer 时立刻 Cleanup+Return 恰好一次并记 reason=pool-arm-failed（未武装则记 pool-unverifiable），这些情况最终仍是瞬间隐藏。绝不销毁任何对象。若其它模组 patch 过 Decay.Play、prefab 或池不可用、或游戏暂停，同样回落为瞬间隐藏。每次溶解都可能播放游戏自己的 MEDIUM_CORPSE_DECOMP 尸体分解音——该音属于原生 decay，不受 Corpse/ExplosionFx 控制，这里也绝不使用被关掉的 ENEMYEXPLODE 爆裂音。关闭后从下一具尸体起完全不做溶解。保存即热重载。");
-        CorpseLaunch = Config.Bind("Corpse", "Launch", true, "本地尸体被击飞：按 MinLaunchDistance/MaxLaunchDistance 与 TravelScale 施加初速。默认 true，与 1.2.16 行为一致。父开关 Corpse/Enabled 关闭时无效；关闭本项只去掉击飞与速度上限，断肢、碎块、爆裂与隐藏/回收租约照旧。保存即热重载。");
+        CorpseLaunch = Config.Bind("Corpse", "Launch", true, "本地布娃娃沿命中方向击飞，带少量散开、抬升与翻滚。MinLaunchDistance、MaxLaunchDistance 与 TravelScale 控制初速，实际位移受碰撞与清理时间影响。默认 true，需开启 Corpse/Enabled。关闭本项只去掉击飞与限速，不改变断肢、碎块、爆裂和清理。保存即热重载。");
         CorpseDismember = Config.Bind("Corpse", "Dismember", true, "尸体断肢：破坏肢体网格并触发游戏原生 Destruction 事件。默认 true，与 1.2.16 行为一致。关闭后不再调用 BreakLimbs（既不破坏肢体也不触发原生 GibData）；击飞、爆裂、隐藏与回收不受影响。父开关 Corpse/Enabled 关闭时无效。保存即热重载。");
         CorpseChunks = Config.Bind("Corpse", "Chunks", true, "断肢产生的碎块（原生 CD_Gib）是否由本插件捕获并加初速、缩放与限距。默认 true，与 1.2.16 行为一致。关闭后碎块仍由游戏原生逻辑生成与回收，本插件不登记、不施加初速、不缩放、不限距；断肢、击飞、爆裂与队列回收不受影响。父开关 Corpse/Enabled 关闭时无效。保存即热重载。");
         CorpseBurstVisual = Config.Bind("Corpse", "BurstVisual", true, "爆裂视觉：原生 FXC_FlyerDeath 特效，按体型与力度可能有多段。默认 true，与 1.2.16 行为一致。父开关 Corpse/Enabled 与 Corpse/ExplosionFx 任一关闭时无效（ExplosionFx 仍是爆裂的总开关）；关闭本项只停视觉，爆裂音效仍按 BurstSound 播放。保存即热重载。");
@@ -169,16 +176,18 @@ public sealed class Plugin : BasePlugin
         DamageFxDiamondThreshold = Config.Bind("DamageFx", "DiamondThreshold", DamageFxPolicy.DiamondThreshold, "本关累计伤害达到该值时进入钻档。默认 20000。夹取规则同 WhiteThreshold，且永不低于金档。保存即热重载。");
         KillHeavyHealthThreshold = Config.Bind("KillIcon", "HeavyHealthThreshold", KillPolicy.DefaultHeavyHealthThreshold, "敌人血量池大于等于该值时使用 BFV 重型（齿轮）击杀图标，同时它就是击杀音效的 BOSS 档线——一个键、一条线，图标与 BOSS 档永远一致。默认 1000，夹取 1–1000000000，NaN 回落 1000。旧 cfg 把该值设在 120 以下时保留原值（ELITE 区间随之空掉）。保存即热重载，在下一次计入击杀时生效。");
         KillMinorHealthThreshold = Config.Bind("KillIcon", "MinorHealthThreshold", KillDefaults.MinorHealthThreshold, "MINOR 与 ELITE 之间的分界：HealthMax 低于该值为 MINOR。默认 120，夹取 1–1000000000；NaN/Infinity 或非正值回落 120。BOSS 线不在这里，而是既有的 KillIcon/HeavyHealthThreshold，所以图标与 BOSS 档不可能互相矛盾。若重型线不高于本行，ELITE 区间为空（低于重型线是 MINOR，达到即 BOSS）——这是保留既有值的确定性结果，不会有任何代码改写它。保存即热重载，在下一次计入击杀时生效。");
-        HitMarkerEnabled = Config.Bind("HitMarker", "Enabled", HitMarkerPolicy.DefaultEnabled, "用 BFV 命中/击杀线条替换原版标记，画在游戏上报的世界位置上：普通命中为白色 X、弱点命中为橙色 X、护甲命中为青色四角括号、击杀为更重的红色线条。默认 true；改成 false 完全恢复原版视觉。若替换无法绘制（开关关闭、图标缺失、相机或投影失败、友伤、零伤害命中），该次事件保留原版标记，反馈不会丢失。保存即热重载。");
-        HitMarkerHitEnabled = Config.Bind("HitMarker", "HitEnabled", true, "命中标记（普通 X、弱点 X、护甲四角括号）独立开关，默认 true，与 1.2.16 行为一致。父开关 HitMarker/Enabled 关闭时无效；关闭本项仍会显示击杀标记。保存即热重载。");
-        HitMarkerKillEnabled = Config.Bind("HitMarker", "KillEnabled", true, "击杀标记（更重的红色线条）独立开关，默认 true，与 1.2.16 行为一致。父开关 HitMarker/Enabled 关闭时无效；关闭本项仍会显示命中标记。两者互不影响。保存即热重载。");
-        HitMarkerSize = Config.Bind("HitMarker", "Size", HitMarkerPolicy.DefaultSize, "线条基础尺寸（1080p 像素）：弱点线条放大 18%，护甲括号缩小 8%，击杀线条放大 35%。默认 64，夹取 16–200，NaN 回落 64。保存即热重载。");
-        HitMarkerNormalColor = Config.Bind("HitMarker", "ColorNormal", HitMarkerPolicy.DefaultNormalColor, "普通命中 X 的颜色，格式 #RRGGBB 或 #RRGGBBAA。默认 #FFFFFF，非法值回落白色。保存即热重载。");
-        HitMarkerWeakspotColor = Config.Bind("HitMarker", "ColorWeakspot", HitMarkerPolicy.DefaultWeakspotColor, "弱点命中 X 的颜色，格式 #RRGGBB 或 #RRGGBBAA。默认 #FF8C00（BFV 中橙），非法值回落默认。保存即热重载。");
-        HitMarkerArmorColor = Config.Bind("HitMarker", "ColorArmor", HitMarkerPolicy.DefaultArmorColor, "护甲命中括号的颜色，格式 #RRGGBB 或 #RRGGBBAA。默认 #49ADC9（BFV 辅助青），非法值回落默认。保存即热重载。");
-        HitMarkerKillColor = Config.Bind("HitMarker", "ColorKill", HitMarkerPolicy.DefaultKillColor, "击杀线条的颜色，格式 #RRGGBB 或 #RRGGBBAA。默认 #B92828（BFV 重红），使击杀不会被看成又一次命中；非法值回落默认。保存即热重载。");
+        HitMarkerEnabled = Config.Bind("HitMarker", "Enabled", HitMarkerPolicy.DefaultEnabled, "用 BFV 命中/击杀线条替换原版标记，画在游戏上报的世界位置上：普通命中、弱点命中、护甲命中各用一种命中动效，击杀用另一种。默认 true；改成 false 完全恢复原版视觉。若替换无法绘制（开关关闭、图标缺失、相机或投影失败、友伤、零伤害命中），该次事件保留原版标记，反馈不会丢失。保存即热重载。");
+        HitMarkerHitEnabled = Config.Bind("HitMarker", "HitEnabled", true, "命中标记（普通、弱点、护甲三种）独立开关，默认 true，与 1.2.16 行为一致。父开关 HitMarker/Enabled 关闭时无效；关闭本项仍会显示击杀标记。保存即热重载。");
+        HitMarkerKillEnabled = Config.Bind("HitMarker", "KillEnabled", true, "击杀标记独立开关，默认 true，与 1.2.16 行为一致。父开关 HitMarker/Enabled 关闭时无效；关闭本项仍会显示命中标记。两者互不影响。保存即热重载。");
+        HitMarkerHitAnimation = Config.Bind("HitMarker", "HitAnimation", "A", "命中动效：A = 外扩，线条由命中点向外扩开；B = 回弹，线条先收拢再弹回。忽略大小写与首尾空白，其他值回落到 A，不影响击杀动效。默认 A，保存即热重载。");
+        HitMarkerKillAnimation = Config.Bind("HitMarker", "KillAnimation", "B", "击杀动效：A = 外扩；B = 回弹。忽略大小写与首尾空白，其他值回落到 B，不影响命中动效。默认 B，保存即热重载。");
+        HitMarkerSize = Config.Bind("HitMarker", "Size", HitMarkerPolicy.DefaultSize, "线条基础尺寸（1080p 像素），同时是新动效的 1 倍基准：普通、装甲、弱点命中与击杀按固定像素长度绘制，并相对本项缩放。默认 64，夹取 16–200，NaN 回落 64。保存即热重载。");
+        HitMarkerNormalColor = Config.Bind("HitMarker", "ColorNormal", HitMarkerPolicy.DefaultNormalColor, "普通命中的颜色，格式 #RRGGBB 或 #RRGGBBAA。新档默认 #F5F9FA；已有指定颜色保留，非法值回落默认。保存即热重载。");
+        HitMarkerWeakspotColor = Config.Bind("HitMarker", "ColorWeakspot", HitMarkerPolicy.DefaultWeakspotColor, "弱点命中内层的颜色，格式 #RRGGBB 或 #RRGGBBAA。新档默认 #FFB548；已有指定颜色保留，非法值回落默认。保存即热重载。");
+        HitMarkerArmorColor = Config.Bind("HitMarker", "ColorArmor", HitMarkerPolicy.DefaultArmorColor, "护甲命中的颜色，格式 #RRGGBB 或 #RRGGBBAA。新档默认 #71D8F4；已有指定颜色保留，非法值回落默认。保存即热重载。");
+        HitMarkerKillColor = Config.Bind("HitMarker", "ColorKill", HitMarkerPolicy.DefaultKillColor, "击杀内层的颜色，格式 #RRGGBB 或 #RRGGBBAA。新档默认 #FF554E，使击杀不会被看成又一次命中；已有指定颜色保留，非法值回落默认。保存即热重载。");
         KillIconDisplay = Config.Bind("KillIcon", "Display", "", "旧版兼容键。从旧版升级且尚未明确使用 KillIcon/HeadEnabled、Card/Enabled 的用户，本键仍按旧语义生效：Head 或无法识别的值 = 头顶图标开、卡片关；Card/Cards = 头顶图标关、卡片开。修改后保存即热重载，下一次 Reload 生效；ViewMode 会记录 Legacy:Head/Legacy:Card。显式设置两个新开关后本键不再生效（ViewMode=Explicit），程序不改写它的既有值。");
-        KillCardEnabled = Config.Bind("Card", "Enabled", KillViewPolicy.DefaultCardEnabled, "击杀卡片开关，默认 true。与头顶图标完全独立：两者可同时开启并同时显示，也可只开其一。F7 与 General/Enabled 仍然同时管住两种呈现。保存即热重载。");
+        KillCardEnabled = Config.Bind("Card", "Enabled", KillViewPolicy.DefaultCardEnabled, "显示两行击杀卡片与下方的命中和击杀分。~ 表示客机估算。头顶图标独立控制。F7 与 General/Enabled 控制整体显示。保存即热重载。");
         KillIconHeadEnabled = Config.Bind("KillIcon", "HeadEnabled", KillViewPolicy.DefaultHeadEnabled, "头顶击杀图标开关，默认 false。与击杀卡片完全独立：两者可同时开启并同时显示。图标在击杀瞬间冻结世界锚点，画在敌人头顶；与当前屏幕投影重叠的可见怪物 hitbox 会把图标整体上移，屏幕顶端放不下时该项安全隐藏（不会强行开启卡片）。F7 与 General/Enabled 仍然同时管住两种呈现。保存即热重载。");
         KillIconHeadOpacity = Config.Bind("KillIcon", "Opacity", KillViewPolicy.DefaultOpacity, "头顶击杀图标与飞行徽记的不透明度，范围 0–1。默认 0.5；越界夹取，NaN/Infinity 回退 0.5。该值只与生命周期淡入淡出相乘一次。保存即热重载。");
         KillIconViewMode = Config.Bind("KillIcon", "ViewMode", "", "内部迁移状态，请勿手动修改：Legacy:Head/Legacy:Card 表示仍由旧 Display 驱动；Explicit 表示使用两个独立新开关。默认空；新装、旧版升级和热重载由插件维护。");
@@ -211,6 +220,9 @@ public sealed class Plugin : BasePlugin
         harmony.PatchAll(typeof(Plugin).Assembly);
         HitMarkerHud.ApplyPatches(harmony, Log);
 
+        DamageSyncLoaded = DamageSyncPresent();
+        HawCoreHealthLink.ResetLogBudget();
+        HawCoreHealthLink.Attach(HawCoreHealthLink.Discover, message => Log.LogInfo(message));
         KillTracker.Reset("plugin-load");
         EnemyBar.Reset();
         Log.LogInfo($"{PluginInfo.Name} {PluginInfo.Version} loaded; local kills only; lethal weakspot is read from eLimbDamageType.Weakspot; damage-number audio=off, opacity={DamageNumberOpacity.Value:0.##}; shotgun damage numbers={ShowShotgunDamageNumbers.Value}, pellet merge={MergeShotgunPellets.Value}; weakspot number colour={DamageNumberWeakspotColor.Value}; focused-enemy health bar={EnemyBarEnabled.Value} (name={EnemyBarShowName.Value}, numbers={EnemyBarShowNumbers.Value}, anchor={EnemyBarAnchor.Value}, opacity={EnemyBarOpacity.Value:0.##}); downed teammate mark={TeammateMarkEnabled.Value} (icon={TeammateMarkIcon.Value}, custom={(string.IsNullOrWhiteSpace(TeammateMarkCustomIcon.Value) ? "<bundled>" : TeammateMarkCustomIcon.Value)}, hideDuringEMP={TeammateMarkHideDuringEmp.Value}); language={Language.Value}; preview={PreviewKey.Value}.");
@@ -234,6 +246,7 @@ public sealed class Plugin : BasePlugin
     // lease) otherwise had no recovery path at all after the plugin went away.
     public override bool Unload()
     {
+        HawCoreHealthLink.Detach();
         try { HitSound.Shutdown(); }
         catch (Exception error) { Log?.LogWarning("[HITSOUND] shutdown failed: " + error.GetType().Name); }
         try { KillTracker.Reset("plugin-unload"); }
@@ -243,6 +256,20 @@ public sealed class Plugin : BasePlugin
     // One receipt per injected MonoBehaviour: ClassInjector.IsTypeRegisteredInIl2Cpp answers the question
     // the real-machine log could not answer ("is the assembly registered?"), and a failure is loud instead
     // of surfacing later as a missing HUD.
+    private static bool DamageSyncPresent()
+    {
+        try
+        {
+            foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                string name = assembly.GetName().Name ?? string.Empty;
+                if (name.IndexOf("DamageSync", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
     private static void RegisterComponent<T>(ManualLogSource log) where T : MonoBehaviour
     {
         ClassInjector.RegisterTypeInIl2Cpp<T>();
@@ -299,14 +326,20 @@ public sealed class Plugin : BasePlugin
 
     // Single source of truth for "does this cue play, and how loud": the legacy HitSound/Enabled
     // and Volume keys keep working as the master switch and master gain, the new per-channel keys
-    // sit under them, and a cfg that never saw the new keys keeps its exact 1.2.16 output.
+    // sit under them, and a cfg that never saw the new keys keeps its exact 1.2.16 output. The
+    // global switch is applied last so disabling it silences every cue without touching the keys.
+    internal static bool MasterEnabled => Enabled != null && Enabled.Value;
+
     internal static SoundSettings SoundNow()
     {
-        if (SoundBinding != null) return SoundBinding.Current();
-        if (SoundConfig != null) return SoundConfig.Defaults();
-        return SoundSettings.Resolve(true, HitSoundPolicy.DefaultHitEnabled, HitSoundPolicy.DefaultKillEnabled,
-            HitSoundPolicy.DefaultHitVolume, HitSoundPolicy.DefaultKillVolume,
-            SoundSettings.ReferenceMasterVolume, SoundSettings.ReferenceMasterVolume);
+        SoundSettings settings;
+        if (SoundBinding != null) settings = SoundBinding.Current();
+        else if (SoundConfig != null) settings = SoundConfig.Defaults();
+        else
+            settings = SoundSettings.Resolve(true, HitSoundPolicy.DefaultHitEnabled, HitSoundPolicy.DefaultKillEnabled,
+                HitSoundPolicy.DefaultHitVolume, HitSoundPolicy.DefaultKillVolume,
+                SoundSettings.ReferenceMasterVolume, SoundSettings.ReferenceMasterVolume);
+        return settings.WithMaster(MasterEnabled);
     }
 
     internal static bool MarkerChannel(HitMarkerKind kind)
@@ -315,7 +348,7 @@ public sealed class Plugin : BasePlugin
         bool channel = kind == HitMarkerKind.Kill
             ? HitMarkerKillEnabled == null || HitMarkerKillEnabled.Value
             : HitMarkerHitEnabled == null || HitMarkerHitEnabled.Value;
-        return HitMarkerPolicy.ChannelEnabled(enabled, channel);
+        return HitMarkerPolicy.ChannelEnabled(MasterEnabled && enabled, channel);
     }
 
     // One bounded receipt per independent channel at load, so a real-machine log can prove which
@@ -379,7 +412,7 @@ public sealed class Plugin : BasePlugin
                 var after = new FileInfo(path);
                 if (!after.Exists || after.LastWriteTimeUtc != stamp || after.Length != length) return;
                 _configReloadGate.MarkApplied(stamp, length);
-                Log.LogInfo("[CONFIG] reloaded HawChow.GTFOKillFeed.cfg from disk.");
+                Log.LogInfo($"[CONFIG] reloaded {Path.GetFileName(path)} from disk.");
                 LogDamageSwitchReceipts(false);
             }
             finally { Config.SaveOnConfigSet = saveOnConfigSet; }
@@ -389,6 +422,34 @@ public sealed class Plugin : BasePlugin
             _configReloadGate.MarkFailed(now);
             if (_configReloadWarnings++ < 4) Log.LogWarning("[CONFIG] hot reload failed: " + error.Message);
         }
+    }
+
+    // BepInEx's BasePlugin.Config is the single config handle every existing Bind / Reload / Save
+    // call already uses. Redirecting that handle keeps all persistence and hot-reload paths on the
+    // HawCore module ConfigFile without duplicating a second binding surface.
+    private bool RedirectConfig(ConfigFile config)
+    {
+        try
+        {
+            if (ReferenceEquals(Config, config)) return true;
+            PropertyInfo property = typeof(BasePlugin).GetProperty("Config", BindingFlags.Public | BindingFlags.Instance);
+            if (property != null && property.CanWrite)
+            {
+                property.SetValue(this, config);
+                if (ReferenceEquals(Config, config)) return true;
+            }
+            FieldInfo field = typeof(BasePlugin).GetField("<Config>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance);
+            if (field != null)
+            {
+                field.SetValue(this, config);
+                if (ReferenceEquals(Config, config)) return true;
+            }
+        }
+        catch
+        {
+            // Fall through to the reference check below.
+        }
+        return ReferenceEquals(Config, config);
     }
 
 }

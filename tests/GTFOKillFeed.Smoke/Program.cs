@@ -224,10 +224,10 @@ internal static class Program
         Check(burst.Sum(1, 0.7f) == 30, "burst window expires older damage");
         Check(burst.Sum(1, 1f) == 0, "burst fully expires");
         burst.Add(1, 2f, float.NaN); Check(burst.Sum(1, 2f) == 0, "non-finite burst sample ignored");
-        var rules = new[] {
+        var rules = EnemyNamePolicy.Index(new[] {
             new EnemyNameRule { RawName = "MOD_Shooter", DisplayName = "自定义射手" },
             new EnemyNameRule { DataBlockId = 13, RawName = "MOD_Shooter", DisplayName = "特定图射手" }
-        };
+        });
         Check(EnemyNamePolicy.Resolve(13, "MOD_Shooter", rules) == "特定图射手", "ID plus raw name beats general raw override");
         Check(EnemyNamePolicy.Resolve(99, "MOD_Shooter", rules) == "自定义射手", "raw-name override works with modded IDs");
         Check(EnemyNamePolicy.Resolve(13, "NEW_MOD_ENEMY", rules) == "NEW_MOD_ENEMY", "ID reuse never aliases a different raw name");
@@ -247,7 +247,7 @@ internal static class Program
         Check(FeedbackPolicy.IsLeaseCurrent(3, 3), "current visual lease is actionable");
         Check(!FeedbackPolicy.IsLeaseCurrent(3, 4), "disabled or reused visual lease rejects old timer");
         Check(!FeedbackPolicy.IsLeaseCurrent(0, 0), "uncaptured lease is never actionable");
-        var keepRaw = new[] { new EnemyNameRule { DataBlockId=13, RawName="Shooter", DisplayName="Shooter" } };
+        var keepRaw = EnemyNamePolicy.Index(new[] { new EnemyNameRule { DataBlockId=13, RawName="Shooter", DisplayName="Shooter" } });
         Check(EnemyNamePolicy.Resolve(13, "Shooter", keepRaw, defaults) == "Shooter", "explicit raw-name override suppresses default nickname");
 
         // Focused-enemy health bar.
@@ -377,11 +377,13 @@ internal static class Program
         GlueGunWieldTests.Run(Check);
         DiagnosticBudgetTests.Run(Check);
         NameFileTests.Run(Check);
+        HawCoreHealthTests.Run(Check);
         TeammateMarkTests.Run(Check);
         EmpBridgeTests.Run(Check);
         IconPipelineTests.Run(Check);
         HotReloadTests.Run(Check);
         CardPresentationTests.Run(Check);
+        GearIconTests.Run(Check);
         CorpseFadeTests.Run(Check);
         FadeInputGuardTests.Run(Check);
         EnemyBarStaggerTests.Run(Check);

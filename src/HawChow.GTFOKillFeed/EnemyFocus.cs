@@ -31,6 +31,10 @@ internal static class EnemyFocus
 
     internal static EnemyAgent Target { get; private set; }
     internal static float Distance { get; private set; }
+    // 1.2.38: straight-line distance (metres) between the local player and the focused enemy, in the same sense the
+    // kill card prints. `Distance` above stays the crosshair ray length that gates focus, so the hiding rules do not
+    // change; this value is only ever what the column displays.
+    internal static float PlayerDistance { get; private set; }
     internal static string Reason { get; private set; } = "idle";
     internal static int MaskValue { get; private set; }
     internal static int HitsSeen { get; private set; }
@@ -46,7 +50,9 @@ internal static class EnemyFocus
         Target = null;
         GlueGunWielded = false;
         Distance = 0f;
+        PlayerDistance = 0f;
         Reason = "idle";
+        ClearSilhouette();
         HitsSeen = 0;
         EnemyHits = 0;
         Bounds.Clear();
@@ -60,6 +66,7 @@ internal static class EnemyFocus
         GlueGunWielded = false;
         Target = null;
         Distance = 0f;
+        PlayerDistance = 0f;
         HitsSeen = 0;
         EnemyHits = 0;
         HitPoint = Vector3.zero;
@@ -158,6 +165,10 @@ internal static class EnemyFocus
             Target = nearest;
             CaptureHitGeometry(nearest, nearestPoint, nearestCollider);
             Distance = nearestDistance;
+            // 1.2.38: the number the column PRINTS is the straight-line distance between the local player and the
+            // enemy - the same pair of world positions KillTracker uses for the kill card - not the crosshair ray hit
+            // length, which measures one collider along the view ray and was never what the player reads.
+            PlayerDistance = Vector3.Distance(player.transform.position, nearest.transform.position);
             Reason = "enemy";
         }
         catch (Exception error)
@@ -343,8 +354,214 @@ internal static class EnemyFocus
         return leftPointer != IntPtr.Zero && leftPointer == rightPointer;
     }
 
-    // World-space top of the focused enemy. The head limb gives the reliable skull position;
-    // renderer bounds are only trusted inside a small window around it.
+
+    // ---- 1.2.38: the projected SILHOUETTE the whole column is placed against -----------------------------------------
+    // A head point has no width, so "6 px right of the head" stands on the shoulder of anything wide. The column needs
+    // the monster's real footprint: the damage-limb COLLIDERS (tighter and cheaper than the renderers, which GTFO
+    // inflates with clothing), unioned, clamped to a plausible window around the enemy, cached per target for the same
+    // 0.35 s window the head measurement uses, and projected here into ONE screen rectangle.
+    private const int SilhouetteSlots = 4;
+    private const float SilhouetteRefreshSeconds = 0.35f;
+    private const float MaxSilhouetteHalfMetres = 2.5f;
+
+    private struct SilhouetteSlot
+    {
+        internal int Id;
+        internal float At;
+        internal Vector3 LocalMin;
+        internal Vector3 LocalMax;
+        internal bool Filled;
+    }
+
+    private static readonly SilhouetteSlot[] SilhouetteCache = new SilhouetteSlot[SilhouetteSlots];
+    private static int _silhouetteCursor;
+
+    // Forget the measured contour of ONE object (Setup/Despawn): a pooled clone must never inherit the previous
+    // occupant's body, and a despawned enemy must not keep a cached box alive.
+    internal static void InvalidateSilhouette(EnemyAgent enemy)
+    {
+        if (enemy == null) return;
+        try
+        {
+            int id = enemy.GetInstanceID();
+            if (id == 0 || id == int.MinValue) return;
+            int slot = FindSilhouette(id);
+            if (slot >= 0) SilhouetteCache[slot] = default;
+        }
+        catch { }
+    }
+
+    // Conservative screen rectangle of the enemy, rebuilt EVERY FRAME from the cached LOCAL contour and the CURRENT root
+    // pose: walking and turning are exact (no 0.35 s lag), and the refresh window now only renews the contour itself,
+    // which is what actually changes when a limb animates. Nothing on this path enumerates components.
+    internal static bool TryGetScreenBox(EnemyAgent enemy, Camera camera, float headOffsetMetres, out BarPolicy.ScreenBox box)
+    {
+        box = default;
+        if (enemy == null || camera == null) return false;
+        Transform root;
+        try { root = enemy.transform; } catch { return false; }
+        if (root == null) return false;
+        if (!TryGetLocalBounds(enemy, root, out Vector3 localMin, out Vector3 localMax)) return false;
+        float left = float.PositiveInfinity, right = float.NegativeInfinity;
+        float low = float.PositiveInfinity, high = float.NegativeInfinity;
+        for (int i = 0; i < 8; i++)
+        {
+            Vector3 corner = new Vector3(
+                (i & 1) == 0 ? localMin.x : localMax.x,
+                (i & 2) == 0 ? localMin.y : localMax.y,
+                (i & 4) == 0 ? localMin.z : localMax.z);
+            Vector3 world;
+            try { world = root.TransformPoint(corner); } catch { return false; }
+            Vector3 screen = camera.WorldToScreenPoint(world);
+            if (screen.z <= 0.1f) return false;
+            if (!FiniteVector(screen)) return false;
+            if (screen.x < left) left = screen.x;
+            if (screen.x > right) right = screen.x;
+            if (screen.y < low) low = screen.y;
+            if (screen.y > high) high = screen.y;
+        }
+        int height = Screen.height;
+        if (height <= 0) return false;
+        float top = height - high;
+        float bottom = height - low;
+        // HeadOffsetMetres keeps its configured meaning on a RELIABLE contour: it lifts the top further, in metres,
+        // exactly as the setting says. This extra point is the only cost of that.
+        float offset = KillPolicy.IsFinite(headOffsetMetres) && headOffsetMetres > 0f ? headOffsetMetres : 0f;
+        if (offset > 0f)
+        {
+            Vector3 topCentre = new Vector3((localMin.x + localMax.x) * 0.5f, localMax.y,
+                (localMin.z + localMax.z) * 0.5f);
+            try
+            {
+                Vector3 lifted = root.TransformPoint(topCentre) + Vector3.up * offset;
+                Vector3 liftedScreen = camera.WorldToScreenPoint(lifted);
+                if (liftedScreen.z > 0.1f && FiniteVector(liftedScreen))
+                {
+                    float liftedTop = height - liftedScreen.y;
+                    if (liftedTop < top) top = liftedTop;
+                }
+            }
+            catch { }
+        }
+        box = new BarPolicy.ScreenBox(left, top, right, bottom, true);
+        return box.IsValid;
+    }
+
+    // The LOCAL contour, refreshed on the same 0.35 s window as the head measurement. Local space is what makes the
+    // per-frame projection both cheap and correct: the box rides the root, so it cannot lag behind the enemy.
+    private static bool TryGetLocalBounds(EnemyAgent enemy, Transform root, out Vector3 localMin, out Vector3 localMax)
+    {
+        localMin = default;
+        localMax = default;
+        int id;
+        try { id = enemy.GetInstanceID(); } catch { id = int.MinValue; }
+        float now = Time.unscaledTime;
+        int slot = FindSilhouette(id);
+        if (slot >= 0 && now >= SilhouetteCache[slot].At && now - SilhouetteCache[slot].At < SilhouetteRefreshSeconds)
+        {
+            localMin = SilhouetteCache[slot].LocalMin;
+            localMax = SilhouetteCache[slot].LocalMax;
+            return SilhouetteCache[slot].Filled;
+        }
+        // A miss is cached as a miss, exactly like the head measurement, so an enemy without usable colliders cannot
+        // re-enumerate every frame.
+        bool valid = MeasureLocalBounds(enemy, root, out localMin, out localMax);
+        StoreSilhouette(id, now, localMin, localMax, valid);
+        return valid;
+    }
+
+    private static int FindSilhouette(int id)
+    {
+        if (id == 0 || id == int.MinValue) return -1;
+        for (int i = 0; i < SilhouetteCache.Length; i++)
+        {
+            if (SilhouetteCache[i].At <= 0f) continue;
+            if (SilhouetteCache[i].Id == id) return i;
+        }
+        return -1;
+    }
+
+    private static void StoreSilhouette(int id, float now, Vector3 localMin, Vector3 localMax, bool filled)
+    {
+        if (id == 0 || id == int.MinValue || !KillPolicy.IsFinite(now)) return;
+        int slot = FindSilhouette(id);
+        if (slot < 0)
+        {
+            slot = _silhouetteCursor;
+            _silhouetteCursor = (_silhouetteCursor + 1) % SilhouetteCache.Length;
+        }
+        SilhouetteCache[slot].Id = id;
+        SilhouetteCache[slot].At = now;
+        SilhouetteCache[slot].LocalMin = localMin;
+        SilhouetteCache[slot].LocalMax = localMax;
+        SilhouetteCache[slot].Filled = filled;
+    }
+
+    private static void ClearSilhouette()
+    {
+        for (int i = 0; i < SilhouetteCache.Length; i++) SilhouetteCache[i] = default;
+        _silhouetteCursor = 0;
+    }
+
+    // The DAMAGE-limb colliders are the body. A trigger that is not a damage limb is a proximity volume, not the monster,
+    // so it is skipped; the union is expressed in ROOT-LOCAL space and clamped to a plausible window, so a stray volume or
+    // an inflated clothing collider cannot blow the contour across the screen.
+    private static bool MeasureLocalBounds(EnemyAgent enemy, Transform root, out Vector3 localMin, out Vector3 localMax)
+    {
+        localMin = default;
+        localMax = default;
+        bool any = false;
+        try
+        {
+            Il2CppArrayBase<Collider> colliders = enemy.GetComponentsInChildren<Collider>(true);
+            if (colliders != null)
+            {
+                for (int i = 0; i < colliders.Length; i++)
+                {
+                    Collider collider = colliders[i];
+                    if (collider == null || !collider.enabled) continue;
+                    bool damageLimb;
+                    try { damageLimb = collider.GetComponentInParent<Dam_EnemyDamageLimb>() != null; }
+                    catch { damageLimb = false; }
+                    if (collider.isTrigger && !damageLimb) continue;
+                    Bounds bounds = collider.bounds;
+                    if (!FiniteVector(bounds.min) || !FiniteVector(bounds.max)) continue;
+                    if (bounds.max.x <= bounds.min.x || bounds.max.y <= bounds.min.y || bounds.max.z <= bounds.min.z) continue;
+                    for (int corner = 0; corner < 8; corner++)
+                    {
+                        Vector3 world = new Vector3(
+                            (corner & 1) == 0 ? bounds.min.x : bounds.max.x,
+                            (corner & 2) == 0 ? bounds.min.y : bounds.max.y,
+                            (corner & 4) == 0 ? bounds.min.z : bounds.max.z);
+                        Vector3 local = root.InverseTransformPoint(world);
+                        if (!FiniteVector(local)) continue;
+                        if (!any) { localMin = local; localMax = local; any = true; }
+                        else
+                        {
+                            localMin = Vector3.Min(localMin, local);
+                            localMax = Vector3.Max(localMax, local);
+                        }
+                    }
+                }
+            }
+        }
+        catch { return false; }
+        if (!any) return false;
+        // Conservatism in LOCAL space: the root IS the enemy, so these are metres from it on every axis.
+        localMin.x = Mathf.Max(localMin.x, -MaxSilhouetteHalfMetres);
+        localMax.x = Mathf.Min(localMax.x, MaxSilhouetteHalfMetres);
+        localMin.z = Mathf.Max(localMin.z, -MaxSilhouetteHalfMetres);
+        localMax.z = Mathf.Min(localMax.z, MaxSilhouetteHalfMetres);
+        localMin.y = Mathf.Max(localMin.y, -MaxBoundsBelowAnchorMetres);
+        localMax.y = Mathf.Min(localMax.y, MaxBoundsAboveRootMetres);
+        return localMax.x > localMin.x && localMax.y > localMin.y && localMax.z > localMin.z;
+    }
+
+    private static bool FiniteVector(Vector3 value)
+        => KillPolicy.IsFinite(value.x) && KillPolicy.IsFinite(value.y) && KillPolicy.IsFinite(value.z);
+
+    // World-space top of the focused enemy. The head limb gives the reliable skull position; renderer bounds are only
+    // trusted inside a small window around it.
     internal static bool TryGetHeadWorld(EnemyAgent enemy, float headOffsetMetres, out Vector3 world)
     {
         world = Vector3.zero;

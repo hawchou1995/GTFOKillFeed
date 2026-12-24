@@ -186,6 +186,7 @@ internal static class ShotgunDamageNumberCapture
 
     internal static ShotgunDamageNumberScope BeginFire(Gear.BulletWeapon weapon, VolleyEntry entry, bool requireMultiPellet = false)
     {
+        if (!Plugin.MasterEnabled) return null;
         try
         {
             uint gearCategoryId = ReadCategoryId(weapon);

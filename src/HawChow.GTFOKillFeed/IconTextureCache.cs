@@ -41,22 +41,6 @@ internal sealed class IconTextureCache
         }
         catch { return "Assets/icons"; }
     }
-
-    internal static bool TryStamp(string path, out DateTime stamp, out long length)
-    {
-        stamp = DateTime.MinValue;
-        length = -1;
-        if (string.IsNullOrWhiteSpace(path)) return false;
-        try
-        {
-            var info = new FileInfo(path);
-            if (!info.Exists) return false;
-            stamp = info.LastWriteTimeUtc;
-            length = info.Length;
-            return true;
-        }
-        catch { return false; }
-    }
 }
 
 // Worker-thread file access with a hard size cap and shared-read so a player editing the PNG in an

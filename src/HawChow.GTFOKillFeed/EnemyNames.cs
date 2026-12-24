@@ -8,7 +8,7 @@ namespace HawChow.GTFOKillFeed;
 
 internal static class EnemyNames
 {
-    private static List<EnemyNameRule> _rules = new();
+    private static Dictionary<(uint, string), string> _rules;
     private static Dictionary<uint, string> _defaults = new();
     private static NameFile _bundled;
     private static DateTime _stamp;
@@ -17,7 +17,7 @@ internal static class EnemyNames
 
     private static bool _useDefaults = true;
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true, ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true, WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-    internal static string FilePath => Path.Combine(Paths.ConfigPath, "HawChow.KillFeed.EnemyNames.json");
+    internal static string FilePath => KillGlobalSettings.ResolveDataFile("HawChow.KillFeed.EnemyNames.json");
     internal static void Initialize()
     {
         try
@@ -48,11 +48,10 @@ internal static class EnemyNames
             if (!file.Exists || file.Length > 256 * 1024) throw new FormatException("Name file missing or exceeds 256 KiB.");
             var config = JsonSerializer.Deserialize<NameFile>(File.ReadAllText(FilePath), JsonOptions);
             if (config?.Rules == null || config.Rules.Count > 1024) throw new FormatException("Rules must be an array with at most 1024 entries.");
-            foreach (var rule in config.Rules)
-                if (!EnemyNamePolicy.Valid(rule)) throw new FormatException("Rules need RawName and a single-line DisplayName up to 96 characters.");
+            var rules = EnemyNamePolicy.Index(config.Rules);
             var defaults = BuildDefaults(config.Names ?? _bundled?.Names ?? new List<NameGroup>());
-            _rules = config.Rules; _defaults = defaults; _useDefaults = config.UseHikariaDefaults; Revision++;
-            Plugin.Instance.Log.LogInfo($"[NAMES] defaults={_defaults.Count};enabled={_useDefaults};overrides={_rules.Count};file={FilePath};custom-rundown IDs may override defaults by exact raw name.");
+            _rules = rules; _defaults = defaults; _useDefaults = config.UseHikariaDefaults; Revision++;
+            Plugin.Instance.Log.LogInfo($"[NAMES] defaults={_defaults.Count};enabled={_useDefaults};overrides={config.Rules.Count};file={FilePath};custom-rundown IDs may override defaults by exact raw name.");
         }
         catch (Exception error) { Plugin.Instance.Log.LogWarning("[NAMES] keeping previous valid mappings: " + error.Message); }
     }

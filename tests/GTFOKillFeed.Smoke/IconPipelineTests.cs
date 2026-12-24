@@ -236,6 +236,54 @@ internal static class IconPipelineTests
         Pump(stale, "mark", pathB, 0.02f);
         check(stale.LoadedPath("mark") != pathA,
             "pipeline: a result for a path that is no longer configured is discarded");
+
+        // Registering the next HUD slot must not cancel the probe for its neighbour.
+        var multi = new IconPipeline(staleIo, new FakeSink(), deferred, null);
+        multi.Tick("normal", pathA, 0);
+        multi.Tick("heavy", pathB, 0);
+        deferred.Flush();
+        multi.Tick("normal", pathA, .01f);
+        deferred.Flush();
+        multi.Tick("normal", pathA, .02f);
+        check(multi.LoadedPath("normal") == pathA, "pipeline: a second slot must not invalidate the first icon on startup");
+
+        // The worker completed A, but the main thread has not drained it when the player changes to B.
+        var lateSink = new FakeSink();
+        var late = new IconPipeline(staleIo, lateSink, deferred, null);
+        late.Tick("mark", pathA, 0);
+        deferred.Flush();
+        late.Tick("mark", pathA, .01f);
+        deferred.Flush();
+        late.Tick("mark", pathB, .02f);
+        check(lateSink.Created == 0, "pipeline: never decode an obsolete completion when the path changes before drain");
+        deferred.Flush();
+        late.Tick("mark", pathB, .03f);
+        deferred.Flush();
+        late.Tick("mark", pathB, .04f);
+        check(late.LoadedPath("mark") == pathB, "pipeline: path changes bypass the previous file's probe delay");
+
+        var clearSink = new FakeSink();
+        var clear = Build(io, clearSink, new InlineRunner(), warnings);
+        Pump(clear, "bundle", pathB, 0);
+        Pump(clear, "custom", pathA, 0);
+        object bundle = clear.Texture("bundle");
+        clear.Tick("custom", null, .05f);
+        check(bundle != null && ReferenceEquals(clear.Texture("custom") ?? clear.Texture("bundle"), bundle)
+            && clear.LoadedPath("custom") == null && clearSink.Released == 1,
+            "pipeline: clearing the custom icon must release only that texture and restore bundled art");
+        Pump(clear, "custom", pathA, .1f);
+        Pump(clear, "custom", "missing.png", .2f);
+        check(clear.Texture("custom") == null && clearSink.Live == 1,
+            "pipeline: a different missing path must not display the previous custom icon");
+
+        var pending = new IconPipeline(staleIo, new FakeSink(), deferred, null);
+        pending.Tick("custom", pathA, 0);
+        deferred.Flush();
+        pending.Tick("custom", pathA, .01f);
+        pending.Tick("custom", null, .02f);
+        deferred.Flush();
+        pending.Tick("bundle", pathB, .03f);
+        check(pending.Texture("custom") == null, "pipeline: a late read cannot resurrect a cleared custom override");
     }
 
     // Runner that holds jobs until the test releases them, proving stale results are dropped.

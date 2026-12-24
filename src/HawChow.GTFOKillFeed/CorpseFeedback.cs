@@ -42,7 +42,7 @@ public sealed class CorpseVisualLease : MonoBehaviour
         _detectCollisions = new bool[_bodies.Length]; _drag = new float[_bodies.Length]; _detection = new CollisionDetectionMode[_bodies.Length];
         for (int i = 0; i < _bodies.Length; i++)
         {
-            var body = _bodies[i]; Origins[i] = body.position; _kinematic[i] = body.isKinematic;
+            var body = _bodies[i]; _kinematic[i] = body.isKinematic;
             _gravity[i] = body.useGravity; _detectCollisions[i] = body.detectCollisions; _drag[i] = body.drag;
             _detection[i] = body.collisionDetectionMode;
         }
@@ -67,41 +67,81 @@ public sealed class CorpseVisualLease : MonoBehaviour
     {
         get { try { return gameObject.activeInHierarchy; } catch { return false; } }
     }
+    // A live root can contain only inactive children while the game is linking a new ragdoll.
+    internal bool HasActiveBody
+    {
+        get
+        {
+            if (_bodies != null)
+                foreach (var body in _bodies)
+                    if (body != null && body.gameObject.activeInHierarchy) return true;
+            return false;
+        }
+    }
     internal Vector3 Center
     {
         get { if (_bodies != null && _bodies.Length > 0 && _bodies[0] != null) return _bodies[0].position; return transform.position; }
     }
     // The horizontal launch speed is handed in from the travel budget (FeedbackPolicy.LaunchSpeedFor); the
-    // vertical kick keeps the historical 1.6 + strength. Nothing here clamps at 9 m/s any more: the caller
+    // vertical kick adds bounded lift to the historical 1.6 + strength. The caller
     // passes the budget-derived cap to Limit, so a configured 8.5 m budget is no longer flattened.
     // Review C3: a body that would move more than MaxDiscreteTravelPerStep in one fixed step is switched to
     // ContinuousDynamic for the flight (a 30 m budget is ~0.73 m/step at 36.7 m/s, i.e. straight through a
     // wall). Everything below the threshold keeps the mode the lease captured - a pooled ragdoll may ship with
     // ContinuousSpeculative, and forcing Discrete there would silently downgrade the game's own setting.
     // RestoreState puts the captured mode back on release, so the pooled ragdoll is left exactly as it was.
-    internal void Launch(Vector3 direction, float strength, float speed)
+    private bool[] _launched;
+    internal float FlightRoll;
+    internal int ProbeIndex;
+    internal Vector3 ProbeOrigin;
+    internal bool Swept;
+    internal int Launch(Vector3 direction, float strength, float speed)
     {
-        if (_bodies == null || _bodies.Length == 0) return;
-        float horizontal = speed > 0f ? speed : 0f;
-        float vertical = FeedbackPolicy.LaunchUpSpeed(strength);
-        bool continuous = FeedbackPolicy.NeedsContinuousCollision(horizontal);
-        Vector3 center = Center;
+        ProbeIndex = -1;
+        Swept = false;
+        if (_bodies == null || _bodies.Length == 0) return 0;
+        _launched = new bool[_bodies.Length];
+        float vertical = FeedbackPolicy.FlightLift(speed, strength, FlightRoll);
+        float spin = (2f + strength * 2f) * (0.8f + FlightRoll * 0.6f);
+        int writes = 0;
+        Vector3 center = default;
         for (int i = 0; i < _bodies.Length; i++)
         {
             var body = _bodies[i];
-            if (body == null) continue;
+            if (body == null || !body.gameObject.activeInHierarchy) continue;
+            // Pooled bodies can still be waiting for their spawn pose at Capture().
+            Vector3 position = body.position;
+            Origins[i] = position;
+            if (writes == 0) center = position;
+            Vector3 outward = position - center;
+            outward.y = 0f;
+            // A small fan in the horizontal plane keeps the limbs from pulling against one another.
+            Vector3 heading = (direction + outward.normalized * 0.12f).normalized;
+            float horizontal = FeedbackPolicy.FlightForward(speed, Vector3.Dot(body.velocity, direction), FlightRoll);
+            Vector3 velocity = heading * horizontal + Vector3.up * vertical;
+            bool continuous = FeedbackPolicy.NeedsContinuousCollision(velocity.magnitude);
             body.isKinematic = false; body.useGravity = true; body.drag = FeedbackPolicy.CorpseDrag;
             body.collisionDetectionMode = continuous ? CollisionDetectionMode.ContinuousDynamic : CapturedDetection(i);
-            Vector3 outward = body.position - center;
-            if (outward.sqrMagnitude < 0.01f) outward = direction;
-            else
-            {
-                outward.y = Mathf.Max(outward.y, 0.15f);
-                outward = (outward.normalized * 0.8f + direction * 0.2f).normalized;
-            }
-            body.velocity = outward * horizontal + Vector3.up * vertical;
-            body.angularVelocity = Vector3.Cross(outward, Vector3.up) * (1f + strength * 2f);
+            body.velocity = velocity;
+            _launched[i] = true;
+            body.angularVelocity = Vector3.Cross(heading, Vector3.up) * spin;
+            Swept |= continuous;
+            if (writes++ == 0) { ProbeIndex = i; ProbeOrigin = center; }
         }
+        return writes;
+    }
+    internal Rigidbody ProbeBody => ProbeIndex >= 0 && ProbeIndex < BodyCount ? _bodies[ProbeIndex] : null;
+    // Renderer eligibility is local to this lease. It says nothing about occlusion or a camera's pixels.
+    internal string RendererState()
+    {
+        try
+        {
+            if (RendererCount == 0) return "no-renderers";
+            foreach (var r in _renderers)
+                if (r != null && r.enabled && !r.forceRenderingOff && r.gameObject.activeInHierarchy) return "eligible";
+            return "disabled-or-inactive";
+        }
+        catch { return "unknown"; }
     }
     // The collision detection mode this body had when the lease captured it. Discrete is only the fallback for a
     // body we never captured (or an out-of-range index), never a substitute for the captured value.
@@ -112,11 +152,12 @@ public sealed class CorpseVisualLease : MonoBehaviour
     // decided by FeedbackPolicy.ShouldClampTravel, so the smoke tests exercise the production comparison.
     internal void Limit(float maxDistance, float maxSpeed)
     {
-        if (_bodies == null) return;
+        if (_bodies == null || _launched == null) return;
         float cap = maxSpeed > 0f ? maxSpeed : FeedbackPolicy.LegacyVelocityCap;
         for (int i = 0; i < _bodies.Length; i++)
         {
-            var body = _bodies[i]; if (body == null || body.isKinematic) continue;
+            if (!_launched[i]) continue;
+            var body = _bodies[i]; if (body == null || body.isKinematic || !body.gameObject.activeInHierarchy) continue;
             Vector3 delta = body.position - Origins[i];
             if (FeedbackPolicy.ShouldClampTravel(delta.sqrMagnitude, maxDistance))
             {
@@ -182,6 +223,7 @@ public sealed class CorpseVisualLease : MonoBehaviour
             try { if (_colliders[i] != null) _colliders[i].enabled = _colliderEnabled[i]; } catch { }
         _renderers = null; _enabled = null; _forceRenderingOff = null; _bodies = null; _kinematic = null; _gravity = null;
         _detectCollisions = null; _drag = null; _detection = null; _colliders = null; _colliderEnabled = null; Origins = null;
+        _launched = null; ProbeIndex = -1; Swept = false;
         Generation = Generation == int.MaxValue ? 1 : Generation + 1;
     }
     private void OnDisable() => RestoreState();
@@ -189,6 +231,7 @@ public sealed class CorpseVisualLease : MonoBehaviour
 
 internal static class CorpseFeedback
 {
+    private static bool _multiplierPatched;
     private sealed class Corpse
     {
         internal EnemyAgent Enemy;
@@ -217,6 +260,8 @@ internal static class CorpseFeedback
         internal bool RagdollInactive;
         internal float RagdollWaitStart = -1f;
         internal int LaunchLeaseGeneration;
+        internal float FlightReadyAt = -1f, LaunchedAt;
+        internal bool SamplePending;
         internal int GibDataCalls, GibDataSetupMisses;
         // 1.2.16 launch bookkeeping: the budget frozen at the schedule (so the log, the applied speed and the
         // position clamp all describe the same number), the speed derived from it, and where the ragdoll came
@@ -467,8 +512,10 @@ internal static class CorpseFeedback
                 }
                 // One launch decision, at 0.02 s and then on every tick until it is closed out - never a branch
                 // that can fall through silently (1.2.16: `BodyCount == 0` did exactly that, 19 times).
-                if (FeedbackPolicy.ShouldApplyLaunch(switches.LaunchActive, item.LaunchClosed, age)) TryLaunchOrAbandon(item, age);
-                if (FeedbackPolicy.ShouldLimitRagdoll(switches.LaunchActive, item.OffSceneCleanupApplied))
+                if (!item.OffSceneCleanupApplied && FeedbackPolicy.ShouldApplyLaunch(switches.LaunchActive, item.LaunchClosed, age)) TryLaunchOrAbandon(item, age);
+                if (item.SamplePending && switches.LaunchActive) SampleFlight(item, age);
+                if (FeedbackPolicy.ShouldLimitRagdoll(switches.LaunchActive, item.OffSceneCleanupApplied)
+                    && item.LaunchApplications > 0 && SameLease(item) && item.LaunchLeaseGeneration == item.Ragdoll.Generation)
                 {
                     // Position safety net (never a floor, and never smaller than the body - review C2) plus a
                     // velocity cap derived from the applied speed: 1.2.15 cut every body at 9 m/s, which
@@ -911,6 +958,7 @@ internal static class CorpseFeedback
             item.RagdollSource = (atDeath ? "ragdoll-at-death:" : "late-lookup:") + item.Ladder;
             item.RagdollInactive = false;
             item.RagdollWaitStart = -1f;
+            item.FlightReadyAt = -1f;
             return true;
         }
         catch (Exception error) { Warn(error); item.RagdollSource = "capture-failed"; return false; }
@@ -980,7 +1028,9 @@ internal static class CorpseFeedback
     // B (1.2.19 real-machine): a usable lease that never became live is its own terminal reason - it was NOT "no
     // ragdoll", so the receipt has to say so (reason=ragdoll-inactive) instead of naming the last search result.
     private static string UnavailableReason(Corpse item)
-        => FeedbackPolicy.IsInactiveRagdollLaunch(item.LaunchApplications, item.RagdollInactive, LeaseLive(item))
+        => item.OffSceneCleanupApplied ? "offscene-recycled"
+            : item.Ragdoll != null && item.Ragdoll.Live && !LeaseLive(item) ? "no-active-bodies"
+            : FeedbackPolicy.IsInactiveRagdollLaunch(item.LaunchApplications, item.RagdollInactive, LeaseLive(item))
             ? "ragdoll-inactive"
             : string.IsNullOrEmpty(item.RagdollSource) ? "no-ragdoll-instance" : item.RagdollSource;
     // The launch state as it appears in any log line - one implementation, in the policy, so a corpse can never
@@ -997,24 +1047,22 @@ internal static class CorpseFeedback
     // Fail closed through the policy: an unreadable or destroyed lease is not live, so nothing is pushed into it.
     private static bool LeaseLive(Corpse item)
     {
-        try { return FeedbackPolicy.IsRagdollLive(item.Ragdoll != null && item.Ragdoll.Live); }
+        try { return FeedbackPolicy.IsRagdollLive(item.Ragdoll != null && item.Ragdoll.Live && item.Ragdoll.HasActiveBody); }
         catch (Exception error) { Warn(error); return false; }
+    }
+    private static void WaitForActiveBody(Corpse item, float age)
+    {
+        item.RagdollInactive = true;
+        item.FlightReadyAt = -1f;
+        if (item.RagdollWaitStart < 0f) item.RagdollWaitStart = age;
     }
     // B: how long the impulse waited for the game to activate the leased body (0 when it was live on the first try).
     private static float WaitedSeconds(Corpse item, float age)
         => item.RagdollWaitStart >= 0f && KillPolicy.IsFinite(age)
             ? Mathf.Max(0f, age - item.RagdollWaitStart)
             : 0f;
-    // The ONLY place that decides what a corpse's launch is. Every exit either applies the impulse (and
-    // records it) or closes the corpse out with a launch=unavailable receipt - there is no third branch, which
-    // is exactly the hole the real machine hit 19 times (a lease with BodyCount == 0 fell through both).
-    // The impulse is applied on the FIRST tick that owns a usable lease (0.02 s), never at the burst, so the
-    // burst FX and the launch are decoupled.
-    // Review R1/R2: there is exactly ONE impulse site and it is guarded by FeedbackPolicy.CanApplyLaunch, which
-    // owns the budget (applications <= 0 or ShouldReapplyLaunch) and takes the lease identity from
-    // IsSameLaunchLease (pointer AND generation). The second ApplyLaunch in 1.2.16 bypassed both, so one corpse
-    // could be pushed on every retry, and a re-captured lease swallowed its replacement impulse while the log
-    // still reported it as applied.
+    // Both lookup paths use the same bounded impulse gate. A live lease may wait briefly for
+    // RagdollMultiplier. The burst channel never decides whether an impulse is allowed.
     private static void TryLaunchOrAbandon(Corpse item, float age)
     {
         FeedbackPolicy.RagdollLease lease = LeaseState(item);
@@ -1068,8 +1116,7 @@ internal static class CorpseFeedback
                 // B: the body exists but is still inactive. Keep the launch PENDING (the same tick retries it, the
                 // same time bound still ends it) and remember when the wait started so the receipts can say how long.
                 // Nothing is closed here: if the body never becomes live, the EndAt stage reports ragdoll-inactive.
-                item.RagdollInactive = true;
-                if (item.RagdollWaitStart < 0f) item.RagdollWaitStart = age;
+                WaitForActiveBody(item, age);
                 return;
             }
             // Already pushed, and this lease either received it or is inside the window: nothing left to decide
@@ -1099,8 +1146,7 @@ internal static class CorpseFeedback
         item.LaunchClosed = true;
         CloseLaunch(item, age);
     }
-    // R2: the identity of the lease that received the impulse. Pointer AND generation, because the game's
-    // Capture() bumps the generation of the same object every time it is re-captured.
+    // Pointer equality prevents a second impulse on recapture. Reads and limits require generation too.
     private static bool SameLease(Corpse item)
         => item.Ragdoll != null
             && FeedbackPolicy.IsSameLaunchLease(item.LaunchLease, item.LaunchLeaseGeneration, item.Ragdoll.Pointer, item.Ragdoll.Generation);
@@ -1278,16 +1324,54 @@ internal static class CorpseFeedback
     // `path` names where the ragdoll actually came from (RagdollSource) - never a give-up reason.
     private static void ApplyLaunch(Corpse item, float age)
     {
+        if (FeedbackPolicy.WaitForMultiplier(_multiplierPatched, age, item.BurstAt, item.LaunchApplications, ref item.FlightReadyAt)) return;
         int bodies = item.Ragdoll.BodyCount;
+        item.Ragdoll.FlightRoll = FeedbackPolicy.FlightRoll(item.Sequence);
         item.Speed = FeedbackPolicy.LaunchSpeedFor(item.Travel, item.Strength);
-        item.Ragdoll.Launch(item.Direction, item.Strength, item.Speed);
+        int written = item.Ragdoll.Launch(item.Direction, item.Strength, item.Speed);
+        if (written == 0)
+        {
+            WaitForActiveBody(item, age);
+            return;
+        }
+        if (item.SamplePending) Log($"flight=skipped;scheduleId={item.Sequence};application=#{item.LaunchApplications};reason=lease-replaced");
+        item.LaunchedAt = age;
+        item.SamplePending = true;
         item.RagdollGeneration = item.Ragdoll.Generation;
         item.LaunchApplications++;
-        // R2: remember the generation with the pointer, so a re-captured lease is a NEW addressee for the impulse.
+        // Deduplicate by pointer. The delayed read also requires this exact generation.
         item.LaunchLease = item.Ragdoll.Pointer;
         item.LaunchLeaseGeneration = item.RagdollGeneration;
         string path = string.IsNullOrEmpty(item.RagdollSource) ? "late-lookup" : item.RagdollSource;
-        Log($"launch=applied;scheduleId={item.Sequence};enemyId={item.EnemyDataId};path={path};application=#{item.LaunchApplications};ragdollBodies={bodies};attempts={item.RagdollLookupAttempts};firstLookupAge={FirstLookupAge(item)};ladder={LadderTried(item)};ladderHit={LadderHit(item)};budget={item.Travel:0.00}m;appliedTravel={FeedbackPolicy.AppliedTravel(item.Travel, item.BodySize):0.00}m;speed={item.Speed:0.00}m/s;distance={FeedbackPolicy.LaunchDistance(item.Speed, item.Strength):0.00}m;capped={(FeedbackPolicy.LaunchSpeedCapped(item.Travel, item.Strength) ? "speed" : "no")};collision={(FeedbackPolicy.NeedsContinuousCollision(item.Speed) ? "continuous" : "discrete")};mode=radial;live={(item.Ragdoll.Live ? "True" : "False")};waited={WaitedSeconds(item, age):0.00}s;age={age:0.00}s");
+        string readback;
+        try { readback = $"{item.Ragdoll.ProbeBody.velocity.magnitude:0.00}m/s"; }
+        catch { readback = "unknown"; }
+        Log($"launch=applied;scheduleId={item.Sequence};enemyId={item.EnemyDataId};path={path};application=#{item.LaunchApplications};ragdollBodies={bodies};written={written};readback={readback};renderers={item.Ragdoll.RendererState()};multiplierPatch={_multiplierPatched};roll={item.Ragdoll.FlightRoll:0.00};attempts={item.RagdollLookupAttempts};firstLookupAge={FirstLookupAge(item)};ladder={LadderTried(item)};ladderHit={LadderHit(item)};budget={item.Travel:0.00}m;appliedTravel={FeedbackPolicy.AppliedTravel(item.Travel, item.BodySize):0.00}m;speed={item.Speed:0.00}m/s;distance={FeedbackPolicy.LaunchDistance(item.Speed, item.Strength):0.00}m;distanceKind=base-estimate;capped={(FeedbackPolicy.LaunchSpeedCapped(item.Travel, item.Strength) ? "speed" : "no")};collision={(item.Ragdoll.Swept ? "continuous" : "captured")};mode=directional-radial;live={(item.Ragdoll.Live ? "True" : "False")};waited={WaitedSeconds(item, age):0.00}s;age={age:0.00}s");
+    }
+    private static void SampleFlight(Corpse item, float age)
+    {
+        float elapsed = age - item.LaunchedAt;
+        if (elapsed < 0.12f && age < item.EndAt) return;
+        item.SamplePending = false;
+        try
+        {
+            var lease = item.Ragdoll;
+            if (age >= item.EndAt || lease == null || !FeedbackPolicy.MaySampleFlight(SameLease(item),
+                item.LaunchLeaseGeneration == lease.Generation, lease.Live, item.OffSceneCleanupApplied))
+            {
+                Log($"flight=skipped;scheduleId={item.Sequence};reason=expired-or-stale");
+                return;
+            }
+            var body = lease.ProbeBody;
+            if (body == null || !body.gameObject.activeInHierarchy)
+            {
+                Log($"flight=skipped;scheduleId={item.Sequence};reason=probe-inactive");
+                return;
+            }
+            Vector3 delta = body.position - lease.ProbeOrigin;
+            Log($"flight=sample;scheduleId={item.Sequence};application=#{item.LaunchApplications};dt={elapsed:0.000}s;body={lease.ProbeIndex};forward={Vector3.Dot(delta, item.Direction):0.00}m;rise={delta.y:0.00}m;moved={delta.magnitude:0.00}m;speed={body.velocity.magnitude:0.00}m/s;kinematic={body.isKinematic};renderers={lease.RendererState()}");
+        }
+        catch (Exception error) { Log($"flight=skipped;scheduleId={item.Sequence};reason=read-failed;error={error.GetType().Name}"); }
     }
     private static Vector3 Chest(EnemyAgent enemy)
     {
@@ -1412,7 +1496,7 @@ internal static class CorpseFeedback
     }
     internal static void CaptureGib(CD_Gib gib)
     {
-        if (!FeedbackPolicy.ShouldTrackChunks(Current().ChunksActive) || _fragmentOwner == null || gib == null || _fragmentOwner.Gibs.Count >= 24) return;
+        if (!Plugin.MasterEnabled || !FeedbackPolicy.ShouldTrackChunks(Current().ChunksActive) || _fragmentOwner == null || gib == null || _fragmentOwner.Gibs.Count >= 24) return;
         foreach (var existing in _fragmentOwner.Gibs) if (existing.Pointer == gib.Pointer) return;
         _fragmentOwner.Gibs.Add(gib);
         GibOwners[gib.Pointer] = _fragmentOwner;
@@ -1542,6 +1626,8 @@ internal static class CorpseFeedback
     internal static void EnterLevel()
     {
         DeathLedger.EnterLevel();
+        try { _multiplierPatched = Harmony.HasAnyPatches("RagdollMultiplier"); }
+        catch (Exception error) { _multiplierPatched = false; Warn(error); }
         if (_customExplosionClip == null) _customExplosionLoadAttempted = false;
         _outsideLevelSkipLogged = false;
     }

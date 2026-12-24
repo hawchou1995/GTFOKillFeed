@@ -148,5 +148,65 @@ internal static class HitMarkerScopeTests
         int third = stack.Push(0f, 0f, 0f, HitKind.Armor, 1202);
         check(third > second && second > first,
             "hitmarker-scope: every impact gets a fresh generation number (a pooled object can never reuse one)");
+
+        // ---- 1.2.38: the part half and the kill half are consumed INDEPENDENTLY --------------------
+        // A death event and its hit event arrive in either order, the hit channel can be switched off
+        // entirely, and a repeated event of either kind must never replay the marker. Every rule below is
+        // the exact one the two Harmony prefixes rely on.
+        var both = new ImpactScopeStack();
+        int bothId = both.Push(1f, 0f, 0f, HitKind.Armor, 500);
+        check(both.TryClaim(500, 1f, 0f, 0f, false, out HitKind bothKind, out int bothPartId)
+            && bothKind == HitKind.Armor && bothPartId == bothId,
+            "hitmarker-scope 1.2.38: the part half claims the armour verdict on the scope's own identity");
+        check(both.TryClaimKill(500, 1f, 0f, 0f, out int bothKillId) && bothKillId == bothId,
+            "hitmarker-scope 1.2.38: the kill half still resolves the same scope after the part half was read");
+        check(!both.TryClaim(500, 1f, 0f, 0f, false, out _, out _),
+            "hitmarker-scope 1.2.38: a repeated part event is refused");
+        check(!both.TryClaimKill(500, 1f, 0f, 0f, out _),
+            "hitmarker-scope 1.2.38: a repeated kill event is refused");
+        check(both.TryIdentify(500, 1f, 0f, 0f, out int bothIdentity) && bothIdentity == bothId,
+            "hitmarker-scope 1.2.38: the identity stays readable after both halves were consumed");
+
+        var reversed = new ImpactScopeStack();
+        int revId = reversed.Push(2f, 0f, 0f, HitKind.Weakspot, 600);
+        check(reversed.TryClaimKill(600, 2f, 0f, 0f, out int revKill) && revKill == revId,
+            "hitmarker-scope 1.2.38: a death event arriving first claims its own half");
+        check(reversed.TryClaim(600, 2f, 0f, 0f, false, out HitKind revKind, out int revPart)
+            && revKind == HitKind.Weakspot && revPart == revId,
+            "hitmarker-scope 1.2.38: the later hit event still claims the part half of that same scope");
+
+        var hitOff = new ImpactScopeStack();
+        int offId = hitOff.Push(3f, 0f, 0f, HitKind.Normal, 700);
+        check(hitOff.TryClaimKill(700, 3f, 0f, 0f, out int offKill) && offKill == offId,
+            "hitmarker-scope 1.2.38: with the hit channel off the kill half still resolves exactly once");
+        check(!hitOff.TryClaimKill(700, 3f, 0f, 0f, out _),
+            "hitmarker-scope 1.2.38: the kill half is consumed at most once even when nothing else claimed it");
+
+        var two = new ImpactScopeStack();
+        int outerScope = two.Push(5f, 0f, 0f, HitKind.Armor, 800);
+        int innerScope = two.Push(6f, 0f, 0f, HitKind.Normal, 800);
+        check(two.TryClaim(800, 6f, 0f, 0f, false, out HitKind innerKind, out int innerPart)
+            && innerKind == HitKind.Normal && innerPart == innerScope,
+            "hitmarker-scope 1.2.38: the part half resolves the innermost matching scope");
+        check(two.TryClaimKill(800, 5f, 0f, 0f, out int outerKill) && outerKill == outerScope,
+            "hitmarker-scope 1.2.38: a kill at the outer position resolves the outer scope, not the inner one");
+        check(two.TryClaim(800, 5f, 0f, 0f, false, out HitKind outerKind, out int outerPart)
+            && outerKind == HitKind.Armor && outerPart == outerScope,
+            "hitmarker-scope 1.2.38: the outer scope still owns its own part half");
+        check(two.TryIdentify(800, 6f, 0f, 0f, out int innerIdentity) && innerIdentity == innerScope,
+            "hitmarker-scope 1.2.38: TryIdentify picks the same innermost scope the part claim used");
+        var nested = new ImpactScopeStack();
+        int plate = nested.Push(41, 0, 0, HitKind.Armor, 900);
+        int body = nested.Push(41, 0, 0, HitKind.Normal, 900);
+        check(!nested.TryClaim(900, 41, 0, 0, true, out _, out _) && nested.PartFor(plate) == HitMarkerKind.Armor,
+            "hitmarker-scope: an unconfirmed zero-damage hit cannot borrow outer armour");
+        nested.RememberPart(body, HitMarkerKind.Weakspot);
+        check(nested.TryClaimKill(900, 41, 0, 0, out int same) && same == body && nested.PartFor(same) == HitMarkerKind.Weakspot,
+            "hitmarker-scope: hit muted, kill still uses the actual weakspot verdict");
+        check(!nested.TryClaimKill(900, 41, 0, 0, out _) && nested.TryIdentify(900, 41, 0, 0, out int repeat) && repeat == body,
+            "hitmarker-scope: duplicate death keeps the same identity and cannot start a second marker");
+        nested.Pop(body);
+        check(nested.PartFor(body) == HitMarkerKind.None && nested.PartFor(0) == HitMarkerKind.None,
+            "hitmarker-scope: an expired or unknown identity has no part");
     }
 }

@@ -15,18 +15,20 @@
   <ItemGroup>
     <!-- Upstream (1.2.17) suite adapted to the hand-written tree: the local sources hold several types per
          file, so the files below are linked instead of the one-type-per-file layout of the company repo. -->
-    <Compile Include="..\..\CfgPresence.cs" Link="prod\CfgPresence.cs" />
-    <Compile Include="..\..\SoundSettings.cs" Link="prod\SoundSettings.cs" />
-    <Compile Include="..\..\SoundConfigPlan.cs" Link="prod\SoundConfigPlan.cs" />
-    <Compile Include="..\..\SoundConfigBinding.cs" Link="prod\SoundConfigBinding.cs" />
-    <Compile Include="..\..\CorpseSwitches.cs" Link="prod\CorpseSwitches.cs" />
-    <Compile Include="..\..\HitSoundPolicy.cs" Link="prod\HitSoundPolicy.cs" />
-    <Compile Include="..\..\HitMarkerPolicy.cs" Link="prod\HitMarkerPolicy.cs" />
-    <Compile Include="..\..\FeedbackPolicy.cs" Link="prod\FeedbackPolicy.cs" />
-    <Compile Include="..\..\KillPolicy.cs" Link="prod\KillPolicy.cs" />
-    <Compile Include="..\..\ConfigHotReloadGate.cs" Link="prod\ConfigHotReloadGate.cs" />
-    <Compile Include="..\..\KillViewPolicy.cs" Link="prod\KillViewPolicy.cs" />
-    <Compile Include="..\..\KillViewConfigApply.cs" Link="prod\KillViewConfigApply.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\CfgPresence.cs" Link="prod\CfgPresence.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\SoundSettings.cs" Link="prod\SoundSettings.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\SoundConfigPlan.cs" Link="prod\SoundConfigPlan.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\SoundConfigBinding.cs" Link="prod\SoundConfigBinding.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\CorpseSwitches.cs" Link="prod\CorpseSwitches.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\HitSoundPolicy.cs" Link="prod\HitSoundPolicy.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\HitMarkerPolicy.cs" Link="prod\HitMarkerPolicy.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\FeedbackPolicy.cs" Link="prod\FeedbackPolicy.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\KillPolicy.cs" Link="prod\KillPolicy.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\GearNameText.cs" Link="prod\GearNameText.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\GearIconPolicy.cs" Link="prod\GearIconPolicy.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\ConfigHotReloadGate.cs" Link="prod\ConfigHotReloadGate.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\KillViewPolicy.cs" Link="prod\KillViewPolicy.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\KillViewConfigApply.cs" Link="prod\KillViewConfigApply.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="Harness.cs" />
     <Compile Include="SoundTests.cs" />

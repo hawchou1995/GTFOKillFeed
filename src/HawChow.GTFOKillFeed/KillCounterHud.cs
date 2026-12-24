@@ -14,6 +14,9 @@ internal static class KillCounterHud
     private static readonly string[] Texts = { "0", "0", "0" };
     private static readonly float[] Widths = new float[3];
     private static readonly GUIContent[] Contents = { new("0"), new("0"), new("0") };
+    private static readonly GUIContent ScoreContent = new("0 PT");
+    private static int _scoreStamp = int.MinValue;
+    private static float _scoreWidth;
     private static GUIStyle _style, _fallbackStyle;
     private static PUI_LocalPlayerStatus _status;
     private static float _nextProbe, _right, _bottom, _scale;
@@ -27,10 +30,13 @@ internal static class KillCounterHud
     {
         _status = null; _layerPointer = IntPtr.Zero; _measured = _scaled = false;
         _nextProbe = 0f; _placedSource = null; _scaleEvidence = null;
+        _scoreWidth = 0f;
+        Array.Fill(LastCounts, int.MinValue);
         Notes.Clear();
     }
     internal static void Tick(float now)
     {
+        if (!Plugin.MasterEnabled) { _measured = _scaled = false; return; }
         if (GameStateManager.CurrentStateName != eGameStateName.InLevel) { _measured = _scaled = false; return; }
         bool resized = _screenWidth != Screen.width || _screenHeight != Screen.height;
         if (now < _nextProbe && !resized) return;
@@ -100,6 +106,7 @@ internal static class KillCounterHud
     }
     internal static void Draw(Texture2D minor, Texture2D elite, Texture2D boss)
     {
+        if (!Plugin.MasterEnabled) return;
         if (Plugin.KillCounterEnabled == null || !Plugin.KillCounterEnabled.Value || !_measured
             || GameStateManager.CurrentStateName != eGameStateName.InLevel
             || Screen.width != _screenWidth || Screen.height != _screenHeight) return;
@@ -114,24 +121,40 @@ internal static class KillCounterHud
             {
                 _style = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleRight, fontStyle = FontStyle.Bold,
                     clipping = TextClipping.Clip, richText = false, padding = new RectOffset(0, 0, 0, 0) };
-                _fallbackStyle = new GUIStyle(_style) { alignment = TextAnchor.MiddleCenter };
+                _style.fontSize = (int)KillCounterPolicy.Font;
+                _fallbackStyle = new GUIStyle(_style) { alignment = TextAnchor.MiddleCenter, fontSize = (int)KillCounterPolicy.Font };
             }
-            _style.fontSize = (int)KillCounterPolicy.Font;
-            float width = KillCounterPolicy.GroupGap * 2f;
+            ScoreView score = KillTracker.Counters.Score(Environment.TickCount64);
+            int scoreStamp = score.Estimated ? ~score.Total : score.Total;
+            if (_scoreStamp != scoreStamp || _scoreWidth == 0f)
+            {
+                ScoreContent.text = score.Counter;
+                _scoreWidth = _style.CalcSize(ScoreContent).x + 3f;
+                _scoreStamp = scoreStamp;
+            }
+            float scoreWidth = _scoreWidth;
+            float width = scoreWidth + KillCounterPolicy.GroupGap * 3f;
             for (int i = 0; i < 3; i++)
             {
                 int count = KillTracker.Counters.Get(Tiers[i], out bool estimated);
                 int stamp = estimated ? -count : count;
-                if (LastCounts[i] != stamp) { LastCounts[i] = stamp; Texts[i] = KillCounterTotals.Format(count, estimated); Contents[i].text = Texts[i]; }
-                Widths[i] = KillCounterPolicy.GroupWidth(_style.CalcSize(Contents[i]).x + 3f);
+                if (LastCounts[i] != stamp)
+                {
+                    Contents[i].text = Texts[i] = KillCounterTotals.Format(count, estimated);
+                    Widths[i] = KillCounterPolicy.GroupWidth(_style.CalcSize(Contents[i]).x + 3f);
+                    LastCounts[i] = stamp;
+                }
                 width += Widths[i];
             }
             string source = _cameraSource;
             if (!KillCounterPolicy.TryLayout(_right, _bottom, _scale, width, _screenWidth, _screenHeight, out KillCounterLayout row))
             { Note("row-does-not-fit"); return; }
-            _fallbackStyle.fontSize = _style.fontSize;
             GUI.matrix = previousMatrix * Matrix4x4.TRS(new Vector3(row.X, row.Y, 0f), Quaternion.identity, new Vector3(row.Scale, row.Scale, 1f));
-            float x = 0f;
+            GUI.color = new Color(0f, 0f, 0f, 0.8f);
+            GUI.Label(new Rect(1f, 1f, scoreWidth, KillCounterPolicy.Icon), ScoreContent, _style);
+            GUI.color = new Color(0.99f, 0.79f, 0.40f, 1f);
+            GUI.Label(new Rect(0f, 0f, scoreWidth, KillCounterPolicy.Icon), ScoreContent, _style);
+            float x = scoreWidth + KillCounterPolicy.GroupGap;
             for (int i = 0; i < 3; i++)
             {
                 var icon = i == 0 ? minor : i == 1 ? elite : boss;

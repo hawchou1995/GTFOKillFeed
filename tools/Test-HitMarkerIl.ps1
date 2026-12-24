@@ -142,7 +142,9 @@ if ((Count-Match $project 'WorldToScreenPoint') -lt 1 -or (Count-Match $project 
 if ((Count-Match $project 'CameraManager::GetCurrentCamera') -lt 1) {
     Fail 'TryProject must use the current camera (no guessed screen centre fallback)'
 }
-if ((Count-Match $submit 'IconReady') -lt 1) { Fail 'Submit must require the per-kind icon before replacing anything' }
+if ((Count-Match $submit 'HitMarkerPolicy::AcceptsSubmission') -lt 1 -or (Count-Match $submit 'TryProject') -lt 1) {
+    Fail 'Submit must keep its channel and projection gates: an event we cannot place keeps the vanilla indicator'
+}
 
 # ---- 5. the armour verdict comes from the PRE-CALL impact scope, never from a late ticket --------
 # RecordHit runs from the finalizer (End), i.e. AFTER the original damage method - and the game may show
@@ -225,8 +227,8 @@ if ($tryShowTypes -ne 'Vector3,HitMarkerKind,Int32') {
     Fail "HitMarkerHud.TryShow must carry the event identity (Vector3,HitMarkerKind,Int32); found $tryShowTypes"
 }
 $tryShowKillText = Get-Text (Get-Method $hud 'TryShowKill')
-if ((Count-Match $tryShowKillText 'ImpactScopeStack::TryIdentify') -lt 1) {
-    Fail 'the death indicator must resolve the same impact identity as its hit indicator (one lethal blow = one line)'
+if ((Count-Match $tryShowKillText 'ImpactScopeStack::TryClaimKill') -lt 1) {
+    Fail 'the death indicator must claim the kill half of the same impact scope its hit indicator described (one lethal blow = one line)'
 }
 $resolveText = Get-Text (Get-Method $hud 'Resolve')
 if ((Count-Match $resolveText 'Identity') -lt 1) {
@@ -306,8 +308,8 @@ function Assert-Const([string]$name, [string]$expectedKind) {
     if ($expectedKind -eq 'float' -and [Math]::Abs([single]$field.Constant - [single]1.35) -gt 0.0001) {
         Fail "HitMarkerPolicy.$name must stay 1.35 (a kill line is visibly larger than a hit line)"
     }
-    if ($expectedKind -eq 'string' -and [string]$field.Constant -ne '#B92828') {
-        Fail "HitMarkerPolicy.$name must stay #B92828 (BFV heavy red, never a hit colour)"
+    if ($expectedKind -eq 'string' -and [string]$field.Constant -ne '#FF554E') {
+        Fail "HitMarkerPolicy.$name must stay #FF554E (the 1.2.38 kill red, never a hit colour)"
     }
     if ($expectedKind -eq 'duration' -and [single]$field.Constant -le 0.18) {
         Fail "HitMarkerPolicy.$name must stay longer than the hit-line lifetime"
@@ -316,21 +318,52 @@ function Assert-Const([string]$name, [string]$expectedKind) {
 Assert-Const 'KillSizeScale' 'float'
 Assert-Const 'DefaultKillColor' 'string'
 Assert-Const 'DefaultKillDurationSeconds' 'duration'
-if ((Count-Match (Get-Text (Get-Method $policy 'Lifetime')) 'DefaultKillDurationSeconds') -lt 0) {
-    Fail 'HitMarkerPolicy.Lifetime must expose the kill lifetime'
+if ((Count-Match (Get-Text (Get-Method $hud 'TryShowKill')) 'ImpactScopeStack::PartFor') -lt 1) {
+    Fail 'A kill must carry its own impact part even when the hit channel is off'
 }
-$tick = Get-Text (Get-Method $hud 'TickIcons')
+$tick = Get-Text (Get-Method $hud 'TickAssets')
 if ((Count-Match $tick 'HitMarkerPolicy::IconKey') -lt 4 -or (Count-Match $tick 'HitMarkerPolicy::IconFile') -lt 4) {
-    Fail 'the icon tick must register all four marker slots (normal/weakspot/armor/kill) through the policy keys'
+    Fail 'the asset tick must register all four marker slots (normal/weakspot/armor/kill) through the policy keys'
 }
+# 1.2.38: the default painter is geometry. The raster path survives only as the custom-icon override, so the
+# two painters must stay separate methods and OnGUI must not draw either of them inline.
 $onGui = Get-Text (Get-Method $hud 'OnGUI')
-if ((Count-Match $onGui 'GUI::DrawTexture') -ne 1) { Fail 'OnGUI must be the only place the marker raster is drawn' }
+if ((Count-Match $onGui 'GUI::DrawTexture') -ne 0) { Fail 'OnGUI must not draw inline: the sprite and geometry painters are separate methods' }
 if ((Count-Match $onGui 'WorldToScreenPoint') -ne 1) { Fail 'the draw must project the stored world position' }
+if ((Count-Match $onGui 'DrawGeometry') -lt 1 -or (Count-Match $onGui 'DrawSprite') -lt 1) {
+    Fail 'OnGUI must choose between the geometry painter and the custom-raster painter'
+}
+if ((Count-Match $onGui 'GUI::get_matrix') -lt 1 -or (Count-Match $onGui 'GUI::set_matrix') -lt 2) {
+    Fail 'OnGUI must save and restore GUI.matrix around the geometry pass (a leaked transform breaks the game HUD)'
+}
+$geometry = Get-Text (Get-Method $hud 'DrawGeometry')
+if ((Count-Match $geometry 'HitMarkerMotion::Build') -ne 1) { Fail 'the geometry painter must build its strokes from HitMarkerMotion.Build' }
+if ((Count-Match $geometry 'Texture2D::get_whiteTexture') -lt 1 -or (Count-Match $geometry 'GUI::DrawTexture') -ne 2 -or (Count-Match $geometry 'HitMarkerPolicy::Alpha') -ne 0) {
+    Fail 'Geometry requires one underlay and one tinted stroke, using the motion alpha only'
+}
+if ((Count-Match $geometry 'Matrix4x4::TRS') -ne 1) { Fail 'the geometry painter must place each stroke with a single Matrix4x4.TRS' }
+if ((Count-Match $geometry 'MarkerStroke') -lt 1) { Fail 'the geometry painter must read the stroke buffer, not allocate per frame' }
+$sprite = Get-Text (Get-Method $hud 'DrawSprite')
+if ((Count-Match $sprite 'GUI::DrawTexture') -ne 1 -or (Count-Match $sprite 'ScaleMode') -lt 1) {
+    Fail 'the custom-raster painter must stay a single scaled GUI.DrawTexture'
+}
+$submit = Get-Text (Get-Method $hud 'Submit')
+if ((Count-Match $submit 'IconReady') -lt 1 -or (Count-Match (Get-Text (Get-Method $hud 'IconReady')) 'Texture2D::get_whiteTexture') -lt 1 -or (Count-Match (Get-Text (Get-Method $hud 'UseSprite')) 'IconPipeline::LoadedHash') -lt 1) {
+    Fail 'Only replace a drawable event, using the loaded texture and its own content hash'
+}
 $update = Get-Text (Get-Method $hud 'Update')
 if ((Count-Match $update 'DrawTexture') -ne 0) { Fail 'Update must not draw; drawing belongs to OnGUI' }
 if ((Count-Match $update 'FindObjectsOfType|FindObjectsByType|FindObjectOfType|Resources::FindObjectsOfTypeAll|SceneManager') -ne 0) {
     Fail 'the marker path must not scan the scene'
 }
+$killEntry = Get-Text (Get-Method $hud 'TryShowKill')
+if ((Count-Match $killEntry 'ImpactScopeStack::TryClaimKill') -lt 1) {
+    Fail 'the death entry point must claim the kill half of its scope, independently of the part half'
+}
+$scopes = Get-Type 'ImpactScopeStack'
+foreach ($api in @('TryClaim', 'TryClaimKill', 'TryIdentify')) {
+    if ($null -eq (Get-Method $scopes $api)) { Fail "ImpactScopeStack.$api must exist: the part half, the kill half and the identity are read through the same matching rule" }
+}
 
 $assembly.Dispose()
-Write-Host 'HIT_MARKER_IL=PASS;PATCHES=ShowHitIndicator+ShowDeathIndicator;OLD_PLAYHIT_SUPPRESSION=removed;ANCHOR=world-impact;ARMOUR_SCOPE=pre-call+consumed-once;NODAMAGE_ARMOUR=scope-gated;KILL_RESOURCE=hitmark-kill.png'
+Write-Host 'HIT_MARKER_IL=PASS;PATCHES=ShowHitIndicator+ShowDeathIndicator;OLD_PLAYHIT_SUPPRESSION=removed;ANCHOR=world-impact;ARMOUR_SCOPE=pre-call+consumed-once;NODAMAGE_ARMOUR=scope-gated;PAINTER=geometry;UNDERLAY=0.55px-per-side;RASTER_OVERRIDE=content-hash;SCOPE_HALVES=part+kill-independent;KILL_ANIMATION=A/B'

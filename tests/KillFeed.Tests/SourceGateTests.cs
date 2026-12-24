@@ -19,6 +19,9 @@ internal static class SourceGateTests
 		ReleaseInvariants();
 		FeatureDocCoversEveryKey();
 		MasterSwitchUntouched();
+		MasterGatesEverything();
+		FirstCardPaintPrepared();
+		FirstBarPaintPrepared();
 	}
 
 	private static string Root()
@@ -28,7 +31,12 @@ internal static class SourceGateTests
 		{
 			if (File.Exists(Path.Combine(directoryInfo.FullName, "GTFOKillFeed.csproj")))
 			{
-				return directoryInfo.FullName;
+				string nested = Path.Combine(directoryInfo.FullName, "HawChow.GTFOKillFeed");
+				return Directory.Exists(nested) ? nested : directoryInfo.FullName;
+			}
+			if (File.Exists(Path.Combine(directoryInfo.FullName, "src", "GTFOKillFeed.csproj")))
+			{
+				return Path.Combine(directoryInfo.FullName, "src", "HawChow.GTFOKillFeed");
 			}
 			directoryInfo = directoryInfo.Parent;
 		}
@@ -44,7 +52,13 @@ internal static class SourceGateTests
 		{
 			name = name.Substring(slash + 1);
 		}
-		return File.ReadAllText(Path.Combine(Root(), name));
+		string path = Path.Combine(Root(), name);
+		if (!File.Exists(path) && name == "README.md")
+		{
+			string doc = Path.Combine(Root(), "..", "..", "docs", "FEATURE-SWITCHES.md");
+			path = File.Exists(doc) ? doc : Path.Combine(Root(), "..", "..", "Thunderstore", name);
+		}
+		return File.ReadAllText(path);
 	}
 
 	private static void ScanRunsBeforeBind()
@@ -258,5 +272,73 @@ internal static class SourceGateTests
 		Harness.Check("gate.master.f7", text.Contains("Config.Bind(\"Input\", \"ToggleKey\", KeyCode.F7"));
 		Harness.Check("gate.master.f9-preview", text.Contains("Config.Bind(\"Input\", \"PreviewKey\", KeyCode.F9"));
 		Harness.Check("gate.mute.independent-path", Read("src/HawChow.GTFOKillFeed/HitSound.cs").Contains("HitSoundPolicy.MuteRequested"));
+	}
+
+	// BLOCK 1: the global master switch (HawCore 模组管理/启用模组, or General/Enabled without HawCore)
+	// is one runtime gate over every custom effect, and disabling it must never swallow vanilla effects.
+	private static void MasterGatesEverything()
+	{
+		string plugin = Read("src/HawChow.GTFOKillFeed/Plugin.cs");
+		string sound = Read("src/HawChow.GTFOKillFeed/SoundSettings.cs");
+		string soundEntry = Read("src/HawChow.GTFOKillFeed/HitSound.cs");
+		string marker = Read("src/HawChow.GTFOKillFeed/HitMarkerHud.cs");
+		string tracker = Read("src/HawChow.GTFOKillFeed/KillTracker.cs");
+		string hud = Read("src/HawChow.GTFOKillFeed/KillHud.cs");
+		string counter = Read("src/HawChow.GTFOKillFeed/KillCounterHud.cs");
+		string corpse = Read("src/HawChow.GTFOKillFeed/CorpseFeedback.cs");
+		string shotgun = Read("src/HawChow.GTFOKillFeed/ShotgunDamageNumberCapture.cs");
+		string attribution = Read("src/HawChow.GTFOKillFeed/CardAttribution.cs");
+		string globals = Read("src/HawChow.GTFOKillFeed/KillGlobalSettings.cs");
+
+		Harness.Check("gate.master.state", plugin.Contains("internal static bool MasterEnabled => Enabled != null && Enabled.Value;"));
+		Harness.Check("gate.master.sound-gated", plugin.Contains("settings.WithMaster(MasterEnabled)"));
+		Harness.Check("gate.master.marker-gated", plugin.Contains("HitMarkerPolicy.ChannelEnabled(MasterEnabled && enabled, channel)"));
+		Harness.Check("gate.master.with-master", sound.Contains("internal SoundSettings WithMaster(bool master)") && sound.Contains("internal readonly bool MasterGate;"));
+		Harness.Check("gate.master.vanilla-indicator-not-muted", soundEntry.Contains("if (!Plugin.MasterEnabled) return true;"));
+		Harness.Check("gate.master.hitmarker-gated", marker.Contains("Plugin.MasterEnabled && (Plugin.HitMarkerEnabled == null || Plugin.HitMarkerEnabled.Value)")
+			&& marker.Contains("if (!Enabled()) return true;"));
+		Harness.Check("gate.master.tracker-gated", tracker.Contains("if (!Plugin.MasterEnabled) return null;")
+			&& tracker.Contains("if (!Plugin.MasterEnabled) return false;"));
+		Harness.Check("gate.master.hud-reset", hud.Contains("KillTracker.Reset(\"master-disabled\")") && hud.Contains("EnemyBar.Reset();")
+			&& hud.Contains("KillTracker.ObserveState(GameStateManager.CurrentStateName);"));
+		Harness.Check("gate.master.counter-gated", counter.Contains("!Plugin.MasterEnabled"));
+		Harness.Check("gate.master.corpse-capture-gated", corpse.Contains("if (!Plugin.MasterEnabled || !FeedbackPolicy.ShouldTrackChunks(Current().ChunksActive)"));
+		Harness.Check("gate.master.shotgun-capture-gated", shotgun.Contains("if (!Plugin.MasterEnabled) return null;"));
+		Harness.Check("gate.master.card-attribution-gated", attribution.Contains("if (!Plugin.MasterEnabled) { Active = default; return; }"));
+		Harness.Check("gate.master.module-active-recorded", globals.Contains("internal static bool HawCoreModuleActive { get; private set; }")
+			&& globals.Contains("hawModuleActive="));
+	}
+
+	private static void FirstCardPaintPrepared()
+	{
+		string text = Read("KillHud.cs");
+		Harness.Check("gate.killcard.style-work-split-off-first-paint",
+			text.Contains("private void PrepareNextStyle()")
+			&& text.Contains("            PrepareNextStyle();")
+			&& !text.Contains("            EnsureStyles();"));
+		Harness.Check("gate.killcard.style-fallback-bounded",
+			text.Contains("private void EnsureStyles()")
+			&& text.Contains("while (_styleStep < 4) PrepareNextStyle();"));
+}
+
+	private static void FirstBarPaintPrepared()
+	{
+		string bar = Read("EnemyBar.cs");
+		string hud = Read("KillHud.cs");
+		Harness.Check("gate.enemybar.style-split-off-first-paint",
+			bar.Contains("internal static void PrepareNextStyle()")
+			&& bar.Contains("private static bool BuildNextStyle()")
+			&& bar.Contains("while (BuildNextStyle()) { }"));
+		Harness.Check("gate.enemybar.disabled-skips-warmup",
+			bar.Contains("        if (Plugin.Enabled == null || !Plugin.Enabled.Value ||\n            Plugin.EnemyBarEnabled == null || !Plugin.EnemyBarEnabled.Value) return;\n        if (StylesReady()) return;\n        BuildNextStyle();"));
+		Harness.Check("gate.enemybar.active-target-fallback",
+			bar.Contains("            EnsureStyles();\n            Color border = ConfigColor("));
+		Harness.Check("gate.enemybar.style-invalidation",
+			bar.Contains("private static void InvalidateStyles()")
+			&& bar.Contains("_nameStyle = _weakspotStyle = _numbersStyle = _staggerStyle = null;")
+			&& bar.Contains("                InvalidateStyles();\n                Drop();"));
+		Harness.Check("gate.enemybar.not-same-frame-as-card",
+			hud.Contains("bool cardStyleWork = _styleStep < 4;")
+			&& hud.Contains("if (!cardStyleWork) EnemyBar.PrepareNextStyle();"));
 	}
 }

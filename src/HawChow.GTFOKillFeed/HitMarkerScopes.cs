@@ -21,7 +21,12 @@ internal struct ImpactScope
     internal float X, Y, Z;
     internal HitKind Kind;
     internal int Frame;
-    internal bool Claimed;   // the armour verdict has already been read by one indicator event
+    // 1.2.38: the part verdict and the kill verdict are consumed INDEPENDENTLY. Turning the hit channel off
+    // must not cost the kill channel its event identity, and a death event that arrives before (or after)
+    // its hit event must still be able to claim its own half exactly once.
+    internal bool PartClaimed;
+    internal bool KillClaimed;
+    internal HitMarkerKind ReportedPart;
 }
 
 // Bounded, LIFO stack of the local impacts currently inside their original damage call. Matching rules:
@@ -30,8 +35,8 @@ internal struct ImpactScope
 //   * the impact position must be within HitMarkerPolicy.ImpactMatchDistanceMetres - deliberately much
 //     tighter than a visual merge radius, so two enemies standing next to each other cannot trade scopes;
 //   * the innermost matching scope wins (nested damage calls);
-//   * the armour verdict (TryClaim) is answered at most once per scope, while the identity (TryIdentify)
-//     stays readable for the whole damage call so a paired death event can be tied to the same event.
+//   * ALL THREE lookups (part verdict, kill verdict, identity) resolve through the same Find, so they can
+//     never disagree about which scope describes this event. Only the consumption differs.
 internal sealed class ImpactScopeStack
 {
     private readonly ImpactScope[] _scopes = new ImpactScope[HitMarkerPolicy.MaxImpactDepth];
@@ -65,29 +70,68 @@ internal sealed class ImpactScopeStack
         return false;
     }
 
-    // Armour verdict for one indicator event. armourOnly restricts the search to confirmed armour impacts
-    // (used for noDamage events, which must never be guessed as armour). The matched scope is marked as
-    // claimed instead of being removed, so a second event of the same call cannot read the verdict again
-    // while the identity below still works for the paired death event.
+    // Part verdict for one hit-indicator event. armourOnly restricts the search to confirmed armour impacts
+    // (used for noDamage events, which must never be guessed as armour). The scope keeps its identity and
+    // its kill half after this claim, so the paired death event still resolves the same id.
     internal bool TryClaim(int frame, float x, float y, float z, bool armourOnly, out HitKind kind, out int id)
     {
         kind = HitKind.Normal;
         id = 0;
-        int index = Find(frame, x, y, z, armourOnly, true);
-        if (index < 0) return false;
+        int index = Find(frame, x, y, z, armourOnly);
+        if (index < 0 || _scopes[index].PartClaimed) return false;
         kind = _scopes[index].Kind;
         id = _scopes[index].Id;
-        _scopes[index].Claimed = true;
+        _scopes[index].PartClaimed = true;
+        return true;
+    }
+
+    internal void RememberPart(int id, HitMarkerKind part)
+    {
+        for (int i = _count - 1; i >= 0; i--)
+        {
+            if (_scopes[i].Id != id) continue;
+            if (_scopes[i].ReportedPart == HitMarkerKind.None) _scopes[i].ReportedPart = part;
+            return;
+        }
+    }
+
+    internal HitMarkerKind PartFor(int id)
+    {
+        for (int i = _count - 1; i >= 0; i--)
+        {
+            if (_scopes[i].Id != id) continue;
+            if (_scopes[i].ReportedPart != HitMarkerKind.None) return _scopes[i].ReportedPart;
+            return _scopes[i].Kind switch
+            {
+                HitKind.Armor => HitMarkerKind.Armor,
+                HitKind.Weakspot => HitMarkerKind.Weakspot,
+                HitKind.Normal => HitMarkerKind.Normal,
+                _ => HitMarkerKind.None
+            };
+        }
+        return HitMarkerKind.None;
+    }
+
+    // Kill verdict for one death-indicator event. Independent of TryClaim: with the hit channel switched off
+    // the part half is simply never consumed, and the kill half still resolves exactly once. Returns the
+    // event identity so the death line can be tied to the very same damage call.
+    internal bool TryClaimKill(int frame, float x, float y, float z, out int id)
+    {
+        id = 0;
+        int index = Find(frame, x, y, z, false);
+        if (index < 0 || _scopes[index].KillClaimed) return false;
+        id = _scopes[index].Id;
+        _scopes[index].KillClaimed = true;
         return true;
     }
 
     // The event identity: the id of the innermost ACTIVE scope that describes this impact, whether or not
-    // its armour verdict was already read. Two events that resolve to the same id come from the same damage
-    // call and may be merged into one line; anything else must stay its own line (review F3).
+    // either half was already read. Two events that resolve to the same id come from the same damage call
+    // and may be merged into one line; anything else must stay its own line (review F3).
     internal bool TryIdentify(int frame, float x, float y, float z, out int id)
     {
         id = 0;
-        int index = Find(frame, x, y, z, false, false);
+        int index = Find(frame, x, y, z, false);
         if (index < 0) return false;
         id = _scopes[index].Id;
         return true;
@@ -98,15 +142,17 @@ internal sealed class ImpactScopeStack
         _count = 0;
     }
 
-    private int Find(int frame, float x, float y, float z, bool armourOnly, bool unclaimedOnly)
+    // The one matching rule all three lookups share: innermost scope, this frame or the previous one, within
+    // the tight impact radius, optionally armour-only. Consumption flags are deliberately not part of it.
+    private int Find(int frame, float x, float y, float z, bool armourOnly)
     {
         for (int i = _count - 1; i >= 0; i--)
         {
             ImpactScope scope = _scopes[i];
-            if (unclaimedOnly && scope.Claimed) continue;
-            if (armourOnly && scope.Kind != HitKind.Armor) continue;
+            // A nested non-armour hit may not borrow an outer armour verdict.
             float distance = HitMarkerPolicy.DistanceSquared(scope.X, scope.Y, scope.Z, x, y, z);
             if (!HitMarkerPolicy.ImpactMatches(frame, scope.Frame, distance)) continue;
+            if (armourOnly && scope.Kind != HitKind.Armor) return -1;
             return i;
         }
         return -1;

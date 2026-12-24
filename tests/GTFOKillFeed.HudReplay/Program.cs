@@ -7,7 +7,7 @@ PlayerGuiLayer Setup()
 {
     Screen.width=2560;Screen.height=1440;
     GuiManager.PlayerLayer=new();KillCounterHud.Reset();KillTracker.Counters.Reset();Plugin.Instance.Log.Lines.Clear();
-    Plugin.KillCounterEnabled.Value=true;GameStateManager.CurrentStateName=eGameStateName.InLevel;
+    Plugin.KillCounterEnabled.Value=true;Plugin.Enabled.Value=true;GameStateManager.CurrentStateName=eGameStateName.InLevel;
     GUI.Icons=0;GUI.Labels.Clear();Transform.Writes=0;GUI.matrix=default;return GuiManager.PlayerLayer;
 }
 void Draw(){KillCounterHud.Tick(100);KillCounterHud.Draw(new(),new(),new());}
@@ -25,7 +25,7 @@ void Compositor(PlayerGuiLayer hud,int width,int height)
 void SiteBar(PlayerGuiLayer hud)=>hud.m_playerStatus.m_healthStartPos=new(1368,57.325f);
 
 var layer=Setup();KillTracker.Counters.Add(KillTier.Elite);Draw();
-Check(GUI.Icons==3 && GUI.Labels.Count==6,"recorded disabled manual camera renders all three icon/number groups");
+Check(GUI.Icons==3 && GUI.Labels.Count==8 && GUI.Labels[0]=="0 PT","score is leftmost before all three icon/number groups");
 Check(GUI.Labels.Contains("1") && GUI.Labels.Contains("0"),"production draw consumes the actual totals, including zero");
 Check(Plugin.Instance.Log.Lines.Any(x=>x.Contains("placed;")&&x.Contains("cellui-manual-verified")),"placed receipt identifies the real compositor");
 Check(Transform.Writes==0,"production Tick/Draw never moves or rescales the native health bar");
@@ -59,9 +59,11 @@ Check(GUI.Icons==6 && GUI.Labels.Contains("1") && scaled.Contains("screen=2560x1
     "a texture smaller than the window projects the same bar edge in viewport space, scales it by the window and says so");
 Check(Math.Abs(Field(scaled,"healthRight")-1824f)<0.1f && Math.Abs(Field(scaled,"healthBottom")-1366.9f)<0.1f,
     "recorded 1368 -> 1824 and 1025.2 -> 1366.9: the scaled edge equals the site's 1440p receipt");
-Check(Math.Abs(Field(scaled,"x")-1640f)<0.1f && Math.Abs(Field(scaled,"y")-1374.9f)<0.1f
-    && Math.Abs(Field(scaled,"width")-184f)<0.1f && Math.Abs(Field(scaled,"height")-26.7f)<0.1f,
-    "the scaled row keeps the recorded 1640.0/1374.9 at 184.0x26.7 under the real bar");
+// "0 PT" is four 8-unit glyphs in the boundary stub, plus 3 units of padding and the group gap.
+float pointsWidth = (4f * 8f + 3f + KillCounterPolicy.GroupGap) * 1440f / 1080f;
+Check(Math.Abs(Field(scaled,"x")+pointsWidth-1640f)<0.1f && Math.Abs(Field(scaled,"y")-1374.9f)<0.1f
+    && Math.Abs(Field(scaled,"width")-pointsWidth-184f)<0.1f && Math.Abs(Field(scaled,"height")-26.7f)<0.1f,
+    "score extends to the left, leaving original 1640.0/1374.9 and 184.0x26.7 tier area intact");
 Check(Math.Abs(Field(scaled,"x")+Field(scaled,"width")-Field(scaled,"healthRight"))<0.1f,
     "the scaled row's right edge is the health-bar coordinate, not a window corner");
 Check(NoCorner() && Transform.Writes==0,"the scaled path never uses a window corner and never writes a native object");
@@ -96,9 +98,11 @@ Check(GUI.Icons==9 && Plugin.Instance.Log.Lines.Any(x=>x.Contains("screen=1920x1
 layer=Setup(); KillTracker.Counters.EnterLevel();
 KillTracker.Counters.ObserveClientHit(1, 2, 3, 1000, 10f, 12f, null);
 KillTracker.Counters.ConfirmClientDeath(1, 2, 3, 1100, KillTier.Minor, false); Draw();
+Check(GUI.Labels[0]=="~10 PT", "an estimate adds a provisional score at the left");
 Check(Receipt("cellui-manual-verified").Contains("counts=~1/0/0") && Transform.Writes==0,
     "the actual HUD draw marks the first estimated tier without native writes");
 KillTracker.Counters.Add(KillTier.Minor, 1); Compositor(layer,1920,1080); KillCounterHud.Tick(100.30f); KillCounterHud.Draw(new(),new(),new());
+Check(GUI.Labels.Contains("10 PT") && !GUI.Labels.Contains("20 PT"), "exact upgrade neither doubles points nor leaves the estimate prefix");
 Check(Receipt("cellui-manual-scaled").Contains("counts=1/0/0"), "same-value exact upgrade removes the estimate marker");
 // Every refused chain must stay refused: there is no window-corner destination left anywhere.
 layer=Setup();Compositor(layer,1920,1080);Screen.width=2560;Screen.height=1080;Draw();
@@ -145,6 +149,8 @@ Check(GUI.Icons==0 && Plugin.Instance.Log.Lines.Any(x=>x.Contains("manual-canvas
 layer=Setup();layer.Visible=false;Draw();Check(GUI.Icons==0,"hidden native HUD hides the counter");
 layer=Setup();GameStateManager.CurrentStateName=eGameStateName.InLobby;Draw();Check(GUI.Icons==0,"no counter in the lobby");
 layer=Setup();Plugin.KillCounterEnabled.Value=false;Draw();Check(GUI.Icons==0,"counter display switch gates drawing");
+layer=Setup();Plugin.Enabled.Value=false;Draw();Check(GUI.Icons==0&&!Plugin.Instance.Log.Lines.Any(x=>x.Contains("placed;")),"the global master switch off gates the counter HUD and records no placement");
+layer=Setup();Plugin.Enabled.Value=false;KillCounterHud.Draw(new(),new(),new());Plugin.Enabled.Value=true;Draw();Check(GUI.Icons==3,"re-enabling the global master switch restores the counter HUD");
 layer=Setup();KillCounterHud.Tick(100);KillCounterHud.Draw(null,null,null);
-Check(GUI.Labels.Contains("I")&&GUI.Labels.Contains("II")&&GUI.Labels.Contains("III")&&GUI.Labels.Count==9,"missing icons preserve all tier labels and numbers");
+Check(GUI.Labels.Contains("I")&&GUI.Labels.Contains("II")&&GUI.Labels.Contains("III")&&GUI.Labels.Count==11,"missing icons preserve score, tier labels and numbers");
 Console.WriteLine($"HUD_REPLAY=PASS;ASSERTIONS={passed};PRODUCTION=Tick+Draw;ENGINE=API-boundary-doubles;GAMEPLAY=NOT-RUN");

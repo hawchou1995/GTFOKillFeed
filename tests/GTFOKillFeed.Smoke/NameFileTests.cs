@@ -33,6 +33,17 @@ internal static class NameFileTests
         string before = File.ReadAllText(EnemyNames.FilePath);
         EnemyNames.Initialize();
         check(File.ReadAllText(EnemyNames.FilePath) == before, "initialization never overwrites existing name config");
+        File.WriteAllText(EnemyNames.FilePath, "{\"Rules\":[" +
+            "{\"RawName\":\"Raw\",\"DisplayName\":\"generic\"}," +
+            "{\"DataBlockId\":13,\"RawName\":\"Raw\",\"DisplayName\":\"first\"}," +
+            "{\"DataBlockId\":13,\"RawName\":\"Raw\",\"DisplayName\":\"second\"}]}");
+        File.SetLastWriteTimeUtc(EnemyNames.FilePath, DateTime.UtcNow.AddSeconds(8));
+        EnemyNames.Tick(12f);
+        check(EnemyNames.Resolve(13, "Raw") == "first" && EnemyNames.Resolve(0, "Raw") == "generic"
+            && EnemyNames.Resolve(13, "raw") == "小白", "specific before generic, first duplicate wins, ordinal match");
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++) EnemyNames.Resolve(13, "Raw");
+        check(GC.GetAllocatedBytesForCurrentThread() == start, "repeated valid name lookups allocate no enumerators");
     }
 }
 
@@ -40,6 +51,14 @@ internal static class NameFileTests
 namespace BepInEx
 {
     internal static class Paths { internal static string ConfigPath; }
+}
+namespace BepInEx.Configuration
+{
+    // Test-only host boundary for KillGlobalSettings: production compiles against real BepInEx.ConfigFile.
+    internal sealed class ConfigFile
+    {
+        internal string ConfigFilePath;
+    }
 }
 namespace HawChow.GTFOKillFeed
 {

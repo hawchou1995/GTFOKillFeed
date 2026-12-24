@@ -28,6 +28,20 @@ internal static class ChannelSwitchTests
         SoundSettings degraded = SoundSettings.Resolve(true, true, true, float.NaN, float.NaN, float.NaN, 0.4f);
         check(Math.Abs(degraded.MasterGain - 1f) < 0.0001f && Math.Abs(degraded.HitVolume - 0.4f) < 0.0001f,
             "audio: NaN master and NaN channel volumes fall back to the reference gain and the channel default");
+        // Global master switch (Game Master / HawCore module): silences both channels without erasing the
+        // player's own channel values, and re-enabling restores exactly those values.
+        SoundSettings masterGated = SoundSettings.Resolve(true, true, true, 0.5f, 0.5f, 0.8f, 0.8f).WithMaster(false);
+        check(!masterGated.HitPlays && !masterGated.KillPlays && !masterGated.AnyPlays
+            && Math.Abs(masterGated.HitVolume - 0.5f) < 0.0001f && Math.Abs(masterGated.KillVolume - 0.5f) < 0.0001f
+            && Math.Abs(masterGated.MasterGain - 1f) < 0.0001f,
+            "audio: the global master switch off silences both channels while preserving per-channel switches and volumes");
+        SoundSettings masterRestored = masterGated.WithMaster(true);
+        check(masterRestored.HitPlays && masterRestored.KillPlays && masterRestored.AnyPlays
+            && Math.Abs(masterRestored.HitVolume - 0.5f) < 0.0001f && Math.Abs(masterRestored.KillVolume - 0.5f) < 0.0001f,
+            "audio: re-enabling the global master switch restores the same channels without losing their values");
+        SoundSettings channelOffStillOff = SoundSettings.Resolve(true, false, true, 0.5f, 0.5f, 0.8f, 0.8f).WithMaster(true);
+        check(!channelOffStillOff.HitPlays && channelOffStillOff.KillPlays,
+            "audio: the global master switch never overrides a per-channel switch that is off");
 
         // ---- audio migration: the scan runs before the first Bind, so the plan must decide the seeds ----
         SoundConfigPlan fresh = SoundConfigPlan.FromText(null, false);
@@ -126,6 +140,12 @@ internal static class ChannelSwitchTests
             && !HitMarkerPolicy.AcceptsSubmission(HitMarkerPolicy.ChannelEnabled(true, false), HitMarkerKind.Normal)
             && !HitMarkerPolicy.AcceptsSubmission(true, HitMarkerKind.None),
             "hit marker: submission requires the master switch, the channel switch and a resolved kind");
+        check(!HitMarkerPolicy.MasterChannel(false, HitMarkerPolicy.ChannelEnabled(true, true))
+            && !HitMarkerPolicy.MasterChannel(false, HitMarkerPolicy.ChannelEnabled(true, false))
+            && !HitMarkerPolicy.AcceptsSubmission(HitMarkerPolicy.MasterChannel(false, true), HitMarkerKind.Normal)
+            && HitMarkerPolicy.MasterChannel(true, HitMarkerPolicy.ChannelEnabled(true, true))
+            && HitMarkerPolicy.AcceptsSubmission(HitMarkerPolicy.MasterChannel(true, HitMarkerPolicy.ChannelEnabled(true, true)), HitMarkerKind.Normal),
+            "hit marker: the global master switch gates both hit and kill marker channels and re-enabling restores them");
 
         // ---- corpse: five independent sub-switches under the master switch ----
         var allOn = new CorpseSwitches(true, true, true, true, true, true, true);

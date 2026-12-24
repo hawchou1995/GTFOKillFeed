@@ -13,9 +13,7 @@ internal enum HitMarkerKind
     Kill = 4,
 }
 
-// What happened when an event reached the marker queue: a new line was added, an older kill line was
-// upgraded by a newer kill event, a duplicate at the same spot was merged (lifetime refreshed) or the
-// event was dropped because the queue is full of older markers.
+// The same impact may upgrade from a hit to a kill. Repeated reports keep the current animation clock.
 internal enum HitMarkerAction
 {
     Dropped = 0,
@@ -67,10 +65,10 @@ internal static class HitMarkerPolicy
 
     // Colours come from the source mod's own palettes (light white, medium orange, HD2 assist cyan); the
     // kill line uses the BFV heavy red so it never reads as another hit.
-    internal const string DefaultNormalColor = "#FFFFFF";
-    internal const string DefaultWeakspotColor = "#FF8C00";
-    internal const string DefaultArmorColor = "#49ADC9";
-    internal const string DefaultKillColor = "#B92828";
+    internal const string DefaultNormalColor = "#F5F9FA";
+    internal const string DefaultWeakspotColor = "#FFB548";
+    internal const string DefaultArmorColor = "#71D8F4";
+    internal const string DefaultKillColor = "#FF554E";
 
     internal static float Size(float configured)
     {
@@ -112,6 +110,9 @@ internal static class HitMarkerPolicy
         => enabled && kind != HitMarkerKind.None && !float.IsNaN(alpha) && alpha > 0f;
 
     internal static bool ChannelEnabled(bool enabled, bool channel) => enabled && channel;
+
+    // The global switch (HawCore 模组管理/启用模组 / General/Enabled) gates both marker channels as one.
+    internal static bool MasterChannel(bool master, bool channelEnabled) => master && channelEnabled;
 
     internal static bool ChannelForKind(bool hitEnabled, bool killEnabled, HitMarkerKind kind)
         => kind == HitMarkerKind.Kill ? killEnabled : hitEnabled;
@@ -203,7 +204,7 @@ internal static class HitMarkerPolicy
     //     distance: a nearby kill can never swallow another enemy's hit line (and the reverse);
     //   * the same identity, kill after hit      -> Upgraded (one lethal blow stays one line);
     //   * the same identity, hit after kill      -> Merged (the kill line already reports that event);
-    //   * the same identity, two hits            -> Merged (lifetime refresh of the very same event).
+    //   * the same identity, two hits            -> Merged without a lifetime refresh.
     internal static HitMarkerAction Resolve(HitMarkerKind existing, int existingIdentity, HitMarkerKind incoming, int incomingIdentity)
     {
         if (incoming == HitMarkerKind.None) return HitMarkerAction.Dropped;
@@ -213,3 +214,287 @@ internal static class HitMarkerPolicy
         return HitMarkerAction.Merged;
     }
 }
+
+// One line of a marker, in 1080p centre-relative pixels. The renderer scales by (size / 64) and by the
+// display resolution, tints by the part and adds a dark underlay; nothing here knows about colour.
+// Width is the FULL stroke width: a quad takes Width * 0.5 on each side of the axis.
+internal struct MarkerStroke
+{
+    internal float X1;
+    internal float Y1;
+    internal float X2;
+    internal float Y2;
+    internal float Width;
+    internal float Alpha;
+    internal bool Inner;
+}
+
+// Geometry of the two motions agreed on the preview sheet, identical to markers.html:
+//   A "outward" - the lines push out of the centre for the first 60 ms, decelerate, shorten and fade;
+//   B "rebound" - the tips pinch in 2-3 px first, then spring back out.
+// A/B is chosen per line, so a hit and a kill can differ; the shipping default is hit A, kill B.
+// Pure math on purpose: no UnityEngine, no allocation, nothing to keep between frames.
+internal static class HitMarkerMotion
+{
+    internal const int MaxStrokes = 12;            // armour kill: 4 inner arms + 4 brackets of 2 arms
+
+    private const float Sqrt2 = 1.41421356f;
+    private const float MinInnerRadius = 3.4f;     // keeps the centre hole open in every frame
+    private const float InnerTipX = 6.9f;          // red X tip, in projected coordinates
+    private const float HitMs = 180f;
+    private const float HitCap = 0.45f;        // a shrinking hit tick keeps at least 55% of its length
+    private const float KillCap = 0.30f;       // the kill's outer ticks keep 70%, so a pair never merges
+    private const float KillMs = 340f;
+
+    // "A"/"B" ignoring case and surrounding blanks. Anything else keeps the shipping default:
+    // hits push out, kills pinch and spring. Manual scan on purpose: Trim() would allocate on every call.
+    internal static bool IsRebound(string value, bool kill)
+    {
+        if (!string.IsNullOrEmpty(value))
+        {
+            int first = 0, last = value.Length - 1;
+            while (first <= last && char.IsWhiteSpace(value[first])) first++;
+            while (last >= first && char.IsWhiteSpace(value[last])) last--;
+            if (last == first)
+            {
+                char c = value[first];
+                if (c == 'A' || c == 'a') return false;
+                if (c == 'B' || c == 'b') return true;
+            }
+        }
+        return kill;
+    }
+
+    // Writes the strokes of one marker at ageSeconds into output and returns how many were written.
+    // Zero means "draw nothing": unknown part, expired age, broken time, or a buffer below MaxStrokes.
+    internal static int Build(HitMarkerKind part, bool kill, bool rebound, float ageSeconds, MarkerStroke[] output)
+    {
+        if (output == null || output.Length < MaxStrokes) return 0;
+        if (float.IsNaN(ageSeconds) || float.IsInfinity(ageSeconds) || ageSeconds < 0f) return 0;
+
+        float ms = ageSeconds * 1000f;
+        if (ms >= (kill ? KillMs : HitMs)) return 0;
+
+        bool known = part == HitMarkerKind.Normal || part == HitMarkerKind.Armor || part == HitMarkerKind.Weakspot;
+        if (!known && !(kill && part == HitMarkerKind.None)) return 0;
+
+        // ---- rhythm -------------------------------------------------------------------------
+        float push = 0f, pinch = 0f, shrink = 1f, aOuter = 1f, aInner = 1f, pushInner = 0f;
+        if (!rebound)
+        {
+            if (!kill)
+            {
+                push = ms < 60f ? 5.4f * EaseOut3(ms / 60f) : 5.4f + 1.8f * (1f - Exponential(-(ms - 60f) / 68f));
+                shrink = 1f - 0.42f * Clamp01((ms - 40f) / 140f);
+                aOuter = aInner = ms < 72f ? 1f : 1f - Clamp01((ms - 72f) / 108f);
+            }
+            else if (ms < 55f)
+            {
+                aInner = aOuter = 1f;
+            }
+            else
+            {
+                float u = ms - 55f;
+                push = 9f * (1f - Exponential(-u / 86f));
+                shrink = 1f - 0.34f * Clamp01(u / 150f);
+                aOuter = 1f - Clamp01(u / 175f);
+                pushInner = 2.2f * (1f - Exponential(-u / 120f));
+                aInner = 1f - Clamp01((ms - 215f) / 125f);
+            }
+        }
+        else if (!kill)
+        {
+            pinch = ms < 34f
+                ? -2.6f * EaseOut(ms / 34f)
+                : -2.6f + 5.6f * EaseOut3(Clamp01((ms - 34f) / 56f));
+            shrink = 1f - 0.18f * Clamp01((ms - 60f) / 120f);
+            aOuter = aInner = ms < 96f ? 1f : 1f - Clamp01((ms - 96f) / 84f);
+        }
+        else if (ms < 40f)
+        {
+            pinch = -2.8f * EaseOut(ms / 40f);
+            aInner = aOuter = 1f;
+        }
+        else
+        {
+            float u = ms - 40f;
+            pinch = -2.8f + 8.0f * EaseOut3(Clamp01(u / 80f)) - 0.7f * Clamp01((u - 80f) / 120f);
+            shrink = 1f - 0.16f * Clamp01(u / 140f);
+            aOuter = 1f - Clamp01((u - 50f) / 150f);
+            aInner = 1f - Clamp01((ms - 230f) / 110f);
+        }
+
+        bool springOut = pinch > 0f;
+        int n = 0;
+
+        if (kill)
+        {
+            // The red inner X: four short thick arms, never pinched, so the middle stays open.
+            for (int i = 0; i < 4; i++)
+            {
+                float sx = (i == 0 || i == 3) ? 1f : -1f;
+                float sy = (i < 2) ? 1f : -1f;
+                Emit(output, ref n, sx * 2.6f, sy * 2.6f, sx * InnerTipX, sy * InnerTipX, 3.0f,
+                    true, false, false, 0f, aInner, pushInner, pushInner, 0f, shrink, false, KillCap);
+            }
+        }
+
+        switch (part)
+        {
+            case HitMarkerKind.Normal:
+                if (!kill)
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        float sx = (i == 0 || i == 3) ? 1f : -1f;
+                        float sy = (i < 2) ? 1f : -1f;
+                        Emit(output, ref n, sx * 3.6f, sy * 3.6f, sx * 9.22f, sy * 9.22f, 2.2f,
+                            false, false, false, 0f, aOuter, push, push, pinch, shrink, springOut, HitCap);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        float sx = (i == 0 || i == 3) ? 1f : -1f;
+                        float sy = (i < 2) ? 1f : -1f;
+                        Emit(output, ref n, sx * 8.3f, sy * 8.3f, sx * 12.29f, sy * 12.29f, 2.0f,
+                            false, false, false, 0f, aOuter, push, push, pinch, shrink, springOut, KillCap);
+                    }
+                }
+                break;
+
+            case HitMarkerKind.Armor:
+            {
+                float reach = kill ? 13f : 10f;
+                for (int i = 0; i < 4; i++)
+                {
+                    float sx = (i == 0 || i == 3) ? 1f : -1f;
+                    float sy = (i < 2) ? 1f : -1f;
+                    float cx = sx * reach, cy = sy * reach;
+                    // Two arms sharing the corner: one shared translation, shortening pulls toward it.
+                    Emit(output, ref n, cx - sx * 6f, cy, cx, cy, 2.0f,
+                        false, true, false, 0f, aOuter, push, push, pinch, shrink, springOut, (kill ? KillCap : HitCap));
+                    Emit(output, ref n, cx, cy - sy * 6f, cx, cy, 2.0f,
+                        false, true, false, 0f, aOuter, push, push, pinch, shrink, springOut, (kill ? KillCap : HitCap));
+                }
+                break;
+            }
+
+            case HitMarkerKind.Weakspot:
+            {
+                // Two ticks per arm. Both take the same offset, so the 1.70 px gap never closes,
+                // and the offset floor keeps the pair clear of the red X.
+                float innerR = 8.2f * Sqrt2;
+                float room = innerR - InnerTipX * Sqrt2 - 0.4f;
+                if (room < 0f) room = 0f;
+                float groupTr = push + pinch;
+                if (groupTr < push)
+                {
+                    float floor = push - room;
+                    if (groupTr < floor) groupTr = floor;
+                }
+
+                if (!kill)
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        float sx = (i == 0 || i == 3) ? 1f : -1f;
+                        float sy = (i < 2) ? 1f : -1f;
+                        Emit(output, ref n, sx * 3.6f, sy * 3.6f, sx * 7.0f, sy * 7.0f, 2.2f,
+                            false, false, false, 0f, aOuter, push, push, pinch, shrink, springOut, HitCap);
+                        Emit(output, ref n, sx * 9.2f, sy * 9.2f, sx * 11.22f, sy * 11.22f, 2.0f,
+                            false, false, false, 0f, aOuter, push, push, pinch, shrink, springOut, HitCap);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        float sx = (i == 0 || i == 3) ? 1f : -1f;
+                        float sy = (i < 2) ? 1f : -1f;
+                        Emit(output, ref n, sx * 8.2f, sy * 8.2f, sx * 11.0f, sy * 11.0f, 1.9f,
+                            false, false, true, groupTr, aOuter, push, push, pinch, shrink, springOut, KillCap);
+                        Emit(output, ref n, sx * 12.2f, sy * 12.2f, sx * 14.29f, sy * 14.29f, 1.8f,
+                            false, false, true, groupTr, aOuter, push, push, pinch, shrink, springOut, KillCap);
+                    }
+                }
+                break;
+            }
+        }
+
+        return n;
+    }
+
+    private static void Emit(MarkerStroke[] output, ref int n, float x1, float y1, float x2, float y2, float width,
+        bool inner, bool rigid, bool translate, float translateBy, float alpha,
+        float pushIn, float pushOut, float pinch, float shrink, bool springOut, float cap)
+    {
+        if (alpha <= 0.001f || n >= MaxStrokes) return;
+
+        float rIn = Sqrt(x1 * x1 + y1 * y1);
+        float rOut = Sqrt(x2 * x2 + y2 * y2);
+        if (rOut < 0.0001f) return;
+        float uox = x2 / rOut, uoy = y2 / rOut;
+
+        float ax, ay, bx, by;
+        if (translate)
+        {
+            // A paired tick moves on the caller's offset, which already carries the clearance floor.
+            float tr = translateBy;
+            ax = x1 + uox * tr; ay = y1 + uoy * tr;
+            bx = x2 + uox * tr; by = y2 + uoy * tr;
+        }
+        else if (!rigid && springOut && !inner)
+        {
+            // Springing back: the whole segment moves, so its length and gaps are untouched.
+            float tr = pushOut + pinch;
+            ax = x1 + uox * tr; ay = y1 + uoy * tr;
+            bx = x2 + uox * tr; by = y2 + uoy * tr;
+        }
+        else if (rigid)
+        {
+            // Both arms of a bracket share the corner vector; shortening pulls the free end into the
+            // corner, so the two arms can never come apart or skew.
+            float tr = pushOut + pinch;
+            float vx = uox * tr, vy = uoy * tr;
+            float cx = x2 + vx, cy = y2 + vy;
+            float fx = x1 + vx, fy = y1 + vy;
+            ax = cx + (fx - cx) * shrink; ay = cy + (fy - cy) * shrink;
+            bx = cx; by = cy;
+        }
+        else
+        {
+            float uix = rIn > 0.0001f ? x1 / rIn : 0f;
+            float uiy = rIn > 0.0001f ? y1 / rIn : 0f;
+            float pin = pushIn;
+            if (rIn + pin < MinInnerRadius) pin = MinInnerRadius - rIn;
+            // A pinch may never eat more than its own length, or a tick would fold over itself.
+            float p = pinch;
+            if (!inner && p < 0f)
+            {
+                float limit = (rOut - rIn) * cap;
+                if (-p > limit) p = -limit;
+            }
+            ax = x1 + uix * pin; ay = y1 + uiy * pin;
+            bx = x2 + uox * (pushOut + p); by = y2 + uoy * (pushOut + p);
+            bx = ax + (bx - ax) * shrink; by = ay + (by - ay) * shrink;
+        }
+
+        output[n].X1 = ax;
+        output[n].Y1 = ay;
+        output[n].X2 = bx;
+        output[n].Y2 = by;
+        output[n].Width = width;
+        output[n].Alpha = alpha;
+        output[n].Inner = inner;
+        n++;
+    }
+
+    private static float Sqrt(float v) { return (float)Math.Sqrt(v); }
+    private static float Exponential(float v) { return (float)Math.Exp(v); }
+    private static float Clamp01(float v) { return v < 0f ? 0f : (v > 1f ? 1f : v); }
+    private static float EaseOut(float u) { return 1f - (1f - u) * (1f - u); }
+    private static float EaseOut3(float u) { float k = 1f - u; return 1f - k * k * k; }
+}
+

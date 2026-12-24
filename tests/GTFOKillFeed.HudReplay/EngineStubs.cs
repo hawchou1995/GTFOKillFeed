@@ -90,11 +90,9 @@ public class GuiLayerBase
 }
 namespace HawChow.GTFOKillFeed
 {
-    internal enum KillTier {Minor,Elite,Boss}
-    internal static class KillPolicy {internal static bool IsFinite(float value)=>float.IsFinite(value);}
     internal class Setting {internal bool Value=true;}
     internal class Log {internal List<string> Lines=new();internal void LogInfo(string line)=>Lines.Add(line);}
-    internal class Plugin {internal static Setting KillCounterEnabled=new();internal static Plugin Instance=new();internal Log Log=new();}
+    internal class Plugin {internal static Setting KillCounterEnabled=new();internal static Setting Enabled=new();internal static bool MasterEnabled=>Enabled!=null&&Enabled.Value;internal static Plugin Instance=new();internal Log Log=new();}
     internal static class KillHud {internal static UnityEngine.Color Ink=new(.91f,.925f,.92f),Accent=new(.9f,.67f,.34f);}
     internal static class KillTracker {internal static KillCounterTotals Counters=new();}
 }

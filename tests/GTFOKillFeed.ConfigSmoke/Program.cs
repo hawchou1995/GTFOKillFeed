@@ -62,6 +62,7 @@ internal static class Progam
         try
         {
             Run(path);
+            GlobalSettingsTests.Run(Check, dir);
         }
         catch (Exception error)
         {
@@ -323,12 +324,17 @@ internal static class Progam
         Check(Math.Abs(heavyHealth.Value - 1000f) < 0.0001f && hitMarkerEnabled.Value
             && Math.Abs(hitMarkerSize.Value - 64f) < 0.0001f,
             "bepinex: a 1000 HP heavy line and hit markers on at 64 px by default");
-        Check(hitMarkerNormal.Value == "#FFFFFF" && hitMarkerWeakspot.Value == "#FF8C00" && hitMarkerArmor.Value == "#49ADC9",
-            "bepinex: the three hit-marker colours default to white / BFV orange / BFV cyan");
-        Check(hitMarkerKill.Value == "#B92828"
-            && HitMarkerPolicy.DefaultKillColor == "#B92828"
-            && HitMarkerPolicy.DefaultKillColor != HitMarkerPolicy.DefaultWeakspotColor,
-            "bepinex: the kill line has its own default colour (#B92828), distinct from every hit colour");
+        Check(hitMarkerNormal.Value == "#F5F9FA" && HitMarkerPolicy.DefaultNormalColor == "#F5F9FA",
+            "bepinex: the normal hit colour defaults to #F5F9FA");
+        Check(hitMarkerWeakspot.Value == "#FFB548" && HitMarkerPolicy.DefaultWeakspotColor == "#FFB548",
+            "bepinex: the weakspot hit colour defaults to #FFB548");
+        Check(hitMarkerArmor.Value == "#71D8F4" && HitMarkerPolicy.DefaultArmorColor == "#71D8F4",
+            "bepinex: the armour hit colour defaults to #71D8F4");
+        Check(hitMarkerKill.Value == "#FF554E" && HitMarkerPolicy.DefaultKillColor == "#FF554E"
+            && HitMarkerPolicy.DefaultKillColor != HitMarkerPolicy.DefaultNormalColor
+            && HitMarkerPolicy.DefaultKillColor != HitMarkerPolicy.DefaultWeakspotColor
+            && HitMarkerPolicy.DefaultKillColor != HitMarkerPolicy.DefaultArmorColor,
+            "bepinex: the kill colour defaults to #FF554E and is distinct from every hit colour");
         Check(focusOutline.Value, "bepinex: EnemyBar/FocusOutlineEnabled defaults to true");
         Check(Math.Abs(fontWeight.Value - 1f) < 0.0001f
             && FeedbackPolicy.NumberUsesBold(fontWeight.Value)
@@ -467,6 +473,63 @@ internal static class Progam
         Check(path.IndexOf("BepInEx", StringComparison.OrdinalIgnoreCase) < 0
             && path.IndexOf("profiles", StringComparison.OrdinalIgnoreCase) < 0,
             "bepinex: the test cfg lives in a private temp folder, never in a profile/BepInEx config dir");
+
+        // ---- 1.2.38 hit/kill animation: two independent keys, A for hits, B for kills ----------
+        string animPath = Path.Combine(Path.GetDirectoryName(path), "HawChow.GTFOKillFeed.anim.cfg");
+        var anim = new ConfigFile(animPath, true);
+        var hitAnim = anim.Bind("HitMarker", "HitAnimation", "A", "");
+        var killAnim = anim.Bind("HitMarker", "KillAnimation", "B", "");
+        Check(hitAnim.Value == "A" && killAnim.Value == "B",
+            "bepinex: HitMarker/HitAnimation defaults to A and HitMarker/KillAnimation defaults to B");
+        Check(!HitMarkerMotion.IsRebound(hitAnim.Value, false) && HitMarkerMotion.IsRebound(killAnim.Value, true),
+            "bepinex: the shipped pair paints hits with expand and kills with rebound");
+
+        // A cfg written before this release has every other HitMarker key and neither animation key.
+        string legacyAnimPath = Path.Combine(Path.GetDirectoryName(path), "HawChow.GTFOKillFeed.anim-legacy.cfg");
+        File.WriteAllText(legacyAnimPath,
+            "[HitMarker]\r\nEnabled = true\r\nHitEnabled = false\r\nKillEnabled = true\r\nSize = 88\r\n" +
+            "ColorNormal = #123456\r\nColorWeakspot = #223344\r\nColorArmor = #334455\r\nColorKill = #667788\r\n");
+        var legacyAnim = new ConfigFile(legacyAnimPath, true);
+        var legacyHitAnim = legacyAnim.Bind("HitMarker", "HitAnimation", "A", "");
+        var legacyKillAnim = legacyAnim.Bind("HitMarker", "KillAnimation", "B", "");
+        var legacySize = legacyAnim.Bind("HitMarker", "Size", HitMarkerPolicy.DefaultSize, "");
+        var legacyKillColor = legacyAnim.Bind("HitMarker", "ColorKill", HitMarkerPolicy.DefaultKillColor, "");
+        var legacyHitOn = legacyAnim.Bind("HitMarker", "HitEnabled", true, "");
+        Check(legacyHitAnim.Value == "A" && legacyKillAnim.Value == "B",
+            "bepinex: a cfg with no animation key binds A/B instead of failing");
+        Check(Math.Abs(legacySize.Value - 88f) < 0.0001f && legacyKillColor.Value == "#667788" && !legacyHitOn.Value,
+            "bepinex: adding the animation keys leaves the player's own Size/ColorKill/HitEnabled untouched");
+
+        // All four pairs through the production reload path: one file write, one Reload, one parse per pair.
+        string[][] pairs = { new[] { "A", "A" }, new[] { "A", "B" }, new[] { "B", "A" }, new[] { "B", "B" } };
+        foreach (string[] pair in pairs)
+        {
+            File.WriteAllText(animPath,
+                "[HitMarker]\r\nHitAnimation = " + pair[0] + "\r\nKillAnimation = " + pair[1] + "\r\nSize = 64\r\n");
+            ReloadLikeProduction(anim, animPath);
+            bool hitRebound = HitMarkerMotion.IsRebound(hitAnim.Value, false);
+            bool killRebound = HitMarkerMotion.IsRebound(killAnim.Value, true);
+            Check(hitAnim.Value == pair[0] && killAnim.Value == pair[1]
+                && hitRebound == (pair[0] == "B") && killRebound == (pair[1] == "B"),
+                "gate: pair " + pair[0] + pair[1] + " reloads and resolves as hit "
+                + (hitRebound ? "rebound" : "expand") + " / kill " + (killRebound ? "rebound" : "expand"));
+        }
+
+        // The parse rule itself, called directly: case, surrounding whitespace, and a broken value.
+        Check(HitMarkerMotion.IsRebound("b", true) && !HitMarkerMotion.IsRebound("a", true)
+            && HitMarkerMotion.IsRebound("B", false) && !HitMarkerMotion.IsRebound("A", false),
+            "gate: the letters are case-insensitive on both channels");
+        Check(!HitMarkerMotion.IsRebound("  a  ", true) && HitMarkerMotion.IsRebound("\tb\n", false),
+            "gate: surrounding whitespace does not change the animation");
+        Check(!HitMarkerMotion.IsRebound("x", false) && !HitMarkerMotion.IsRebound("", false)
+            && !HitMarkerMotion.IsRebound(null, false),
+            "gate: an unknown, empty or null value on the hit key falls back to A (expand)");
+        Check(HitMarkerMotion.IsRebound("x", true) && HitMarkerMotion.IsRebound("", true)
+            && HitMarkerMotion.IsRebound(null, true),
+            "gate: an unknown, empty or null value on the kill key falls back to B (rebound)");
+        Check(!HitMarkerMotion.IsRebound("x", false) && HitMarkerMotion.IsRebound("B", false)
+            && !HitMarkerMotion.IsRebound("a", true),
+            "gate: one key's invalid value never changes the other key's explicit choice");
     }
 }
 

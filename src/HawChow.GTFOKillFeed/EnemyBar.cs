@@ -43,17 +43,32 @@ internal static class EnemyBar
     // 1.2.25: the row's line buffer, filled from the present tokens only, so an omitted item can never leave an empty
     // line and drawing a wrapped row does not allocate. IMGUI is single-threaded, so one buffer is enough.
     private static readonly string[] StaggerLines = new string[BarPolicy.MaxStaggerTokens];
+
+    // The stagger row is laid out ONCE per frame (BuildStaggerLayout) and that single result feeds both the block height
+    // and the painting. The token strings are cached on the 0.35 s row refresh, so the per-frame pass allocates nothing on
+    // the normal single-line path.
+    private struct StaggerLayout
+    {
+        internal bool Visible;
+        internal int Lines;
+        internal int Font;
+        internal float LineHeight;
+        internal float Height;
+    }
+    private static StaggerLayout _staggerLayout;
+    private static readonly string[] _staggerTokens = new string[BarPolicy.MaxStaggerTokens];
+    private static readonly float[] _staggerWidths = new float[BarPolicy.MaxStaggerTokens];
+    private static int _staggerTokenCount;
     private static GUIStyle _staggerStyle;
     private static BarPolicy.StaggerValues _stagger = BarPolicy.StaggerValues.None;
     private static string _labelStagger = string.Empty;
     // 1.2.25: which enemy the cached row describes. A different id means the row is not this target's numbers, so it is
     // recomputed before the next draw instead of being reused inside the 0.35 s refresh window.
     private static int _staggerTargetId = int.MinValue;
-    // 1.2.23: the name label's real first-glyph x (rect + alignment + padding/content offset), shared by the green
-    // row so it starts exactly under the monster name; invalid when the name is hidden, which makes the row use the
-    // health bar's own left edge instead.
-    private static float _nameOriginX;
-    private static bool _nameOriginValid;
+    private static float _nameWidth, _healthWidth, _distanceWidth, _partWidth, _rowSpacing;
+    private static float _partHeight, _statusWidth, _statusHeight;
+    private static bool _partStacked;
+    private static string _firstPair = string.Empty;
     private static EnemyAgent _target;
     private static string _name = string.Empty;
     private static string _weakspotPart = string.Empty, _partLanguage;
@@ -66,6 +81,34 @@ internal static class EnemyBar
     private static float _shownFor, _lostFor;
     private static bool _haveTarget, _wasFocused;
     private static float _lastNow;
+    // ---- 1.2.38: the column -----------------------------------------------------------------------------------------
+    // Straight-line distance the column prints (local player -> enemy, metres) and the cached 0.1 m text keyed on the
+    // printed step, so following a moving enemy allocates nothing until that step changes.
+    private static float _distance;
+    private static int _distanceDecimetres = int.MinValue;
+    private static readonly GUIContent DistanceContent = new();
+    // Placement mode of the last frame. A column on the band boundary keeps its side instead of flickering.
+    private static BarPolicy.BarPlacement _placement = BarPolicy.BarPlacement.Above;
+    // The rect the column was last drawn in: the frozen kill frame reuses it verbatim.
+    private static float _lastBarX, _lastBarY, _lastBarWidth, _lastBarHeight;
+    // Which OBJECT the column is focused on (native pointer + instance id) and when. The death callback is matched on
+    // this pair, never on the enemy's species/DataID.
+    private static long _lastTargetPointer;
+    // Which object PRODUCED the last drawn frame and which object owns a frozen frame are both decided by the pure
+    // BarPolicy.FreezeBook, so what a Setup, a Despawn or an unusable frame may clear is provable off-engine instead of
+    // being re-derived at every call site. _lastTargetPointer stays here because the focus and grace checks read it.
+    private static BarPolicy.FreezeBook _freezes;
+    private static float _lastFocusAt = float.NegativeInfinity;
+    private static float _lastAliveHealth;
+    // A death callback that lands one frame after focus was dropped is still attributable to that object, but only
+    // inside this window - an old kill may never resurrect a column.
+    private const float OnDeathGraceSeconds = 0.10f;
+    // ---- frozen kill frame -------------------------------------------------------------------------------------------
+    // The freeze flag and the identity that owns it live in _freezes (RecordDrawn / TryBeginFreeze / ClearFreeze). Only
+    // the data the frozen frame paints stays here: its clock, the distance it prints, and the rect the player last saw.
+    private static float _deathAt = float.NegativeInfinity;
+    private static float _deathDistance;
+    private static float _deathBarX, _deathBarY, _deathBarWidth, _deathBarHeight;
     // Independent diagnostic budgets: the LogFocus debug switch must never be able to silence real bar
     // exceptions, and exception warnings must never eat the focus-log budget.
     private static readonly DiagnosticBudget WarningBudget = new();
@@ -86,6 +129,7 @@ internal static class EnemyBar
     private static string _labelSourceName, _labelSourcePart;
     private static int _labelHealth = int.MinValue, _labelMaxHealth = int.MinValue;
     private static bool _labelNamed, _labelPartVisible, _labelNumbered, _labelFoamMode;
+    private static string _labelDistance = string.Empty;
 
     internal static void Reset()
     {
@@ -103,25 +147,24 @@ internal static class EnemyBar
         _ghost = 0f;
         _shownFor = 0f;
         _lostFor = 0f;
-        _haveTarget = false;
+        _haveTarget = _wasFocused = false;
         _hasAnchor = false;
-        _labelName = string.Empty;
-        _labelPart = string.Empty;
-        _labelNumbers = string.Empty;
-        _labelSourceName = null;
-        _labelSourcePart = null;
-        _labelHealth = int.MinValue;
-        _labelMaxHealth = int.MinValue;
-        _labelNamed = false;
-        _labelPartVisible = false;
-        _labelNumbered = false;
         _labelFoamMode = false;
         _stagger = BarPolicy.StaggerValues.None;
         _labelStagger = string.Empty;
         _staggerTargetId = int.MinValue;
-        _nameOriginValid = false;
-        _nameOriginX = 0f;
+        // 1.2.38: the column state - distance text, frozen kill frame, placement hysteresis and the last drawn rect.
+        _distance = 0f;
+        _placement = BarPolicy.BarPlacement.Above;
+        _lastTargetPointer = 0L;
+        _lastFocusAt = float.NegativeInfinity;
+        _lastAliveHealth = 0f;
+        _lastBarX = 0f;
+        _lastBarY = 0f;
+        _freezes = default;
+        ClearDeath();
         EnemyFocus.Reset();
+        InvalidateStyles();
     }
 
     internal static void Tick(float now, bool hudVisible)
@@ -131,8 +174,17 @@ internal static class EnemyBar
             float delta = _lastNow <= 0f ? 0f : Mathf.Clamp(now - _lastNow, 0f, 0.25f);
             _lastNow = now;
 
+            // 1.2.38: the frozen kill frame expires on its own clock, before anything else can touch it.
+            if (_freezes.Frozen && BarPolicy.DeathFinished(now - _deathAt)) ClearDeath();
+
             if (Plugin.Enabled == null || !Plugin.Enabled.Value ||
-                Plugin.EnemyBarEnabled == null || !Plugin.EnemyBarEnabled.Value || !hudVisible)
+                Plugin.EnemyBarEnabled == null || !Plugin.EnemyBarEnabled.Value)
+            {
+                InvalidateStyles();
+                Drop();
+                return;
+            }
+            if (!hudVisible)
             {
                 Drop();
                 return;
@@ -157,22 +209,40 @@ internal static class EnemyBar
                 {
                     _lostFor += delta;
                 }
+                // The frozen kill frame is NOT governed by this fade: it runs its own 0.30 s + 0.15 s clock and owns its own
+                // text, so neither the fade clock nor the cached-label cleanup may run underneath it. (It used to: a loss
+                // arriving on the death frame wiped the name, the distance and the readout one frame into the hold.)
+                if (!_freezes.Frozen && !_haveTarget && _lostFor >= BarPolicy.HoldSeconds + BarPolicy.FadeOutSeconds)
+                {
+                    // The fade is over: nothing of the old target may be replayed, frozen later, or reused as a position.
+                    _hasAnchor = false;
+                    ClearDrawnFrame();
+                    ClearLabelCache();
+                }
                 return;
             }
 
             int id = SafeId(found);
+            // A LIVE focused enemy always wins over a frozen frame. This is also the pooling guard: an EnemyAgent that
+            // comes back alive as the same object clears the previous occupant's "已击杀" line right here.
+            if (_freezes.Frozen) ClearDeath();
             bool switched = !_haveTarget || (id != int.MinValue && _targetId != int.MinValue && id != _targetId);
             string language = Plugin.Language != null ? Plugin.Language.Value : "zh";
             if (switched)
             {
                 _shownFor = 0f;
                 _hasAnchor = false;
+                // A new target inherits NOTHING from the previous one: not the drawn rect (a death before the first
+                // frame must not freeze the old position) and not the cached label text (which carries the old name).
+                ClearDrawnFrame();
+                ClearLabelCache();
                 // 1.2.25: a new target must never inherit the previous enemy's green row - not even for the fraction of a
                 // frame between the switch and the refresh below. The row drops to "no item" FIRST, so a throwing read
                 // leaves an empty row instead of the old numbers.
                 _stagger = BarPolicy.StaggerValues.None;
                 _labelStagger = string.Empty;
                 _staggerTargetId = int.MinValue;
+                _lastAliveHealth = 0f;
                 ReadHealth(found, out _health, out _maxHealth);
                 _ghost = BarPolicy.FillFraction(_health, _maxHealth);
             }
@@ -206,21 +276,37 @@ internal static class EnemyBar
                 // ever be the current target's numbers - and it is empty on the very first frame after a switch.
                 _stagger = ReadStagger(found);
                 _labelStagger = BarPolicy.StaggerLine(_stagger, language);
+                // The tokens are cached HERE (0.35 s cadence), so the per-frame layout pass never rebuilds them.
+                BarPolicy.StaggerTokens(_stagger, language, out _staggerTokens[0], out _staggerTokens[1],
+                    out _staggerTokens[2]);
+                BarPolicy.CompactTokens(_staggerTokens);
+                _firstPair = _staggerTokens[0] + BarPolicy.StaggerSeparator + _staggerTokens[1];
+                _staggerTokenCount = BarPolicy.StaggerTokenCount(_stagger);
                 _staggerTargetId = id;
                 _weakspotRefreshAt = now;
             }
             if (switched && FocusAcquiredBudget.TryUse(12))
-                Plugin.Instance?.Log.LogInfo($"[BAR] focus=acquired;enemyId={SafeDataId(found)};name={_name};weakspotTags={_weakspotPart};distance={EnemyFocus.Distance:0.0}m;health={BarPolicy.DisplayValue(_health)};maxHealth={BarPolicy.DisplayValue(_maxHealth)}");
+                Plugin.Instance?.Log.LogInfo($"[BAR] focus=acquired;enemyId={SafeDataId(found)};instance={id};name={_name};weakspotTags={_weakspotPart};distance={EnemyFocus.Distance:0.0}m;playerDistance={EnemyFocus.PlayerDistance:0.0}m;health={BarPolicy.DisplayValue(_health)};maxHealth={BarPolicy.DisplayValue(_maxHealth)}");
 
             _targetId = id;
             _target = found;
             _haveTarget = true;
             _lostFor = 0f;
             _shownFor += delta;
+            // 1.2.38: which OBJECT this column belongs to, and when it was last focused. The death callback is matched on
+            // exactly this pair, never on the species id, so a kill of the same type cannot freeze another one's frame.
+            _lastTargetPointer = SafePointer(found);
+            _lastFocusAt = now;
+            // The printed distance is the straight line between the local player and the enemy (EnemyFocus.PlayerDistance),
+            // not the crosshair ray hit that gates focus.
+            _distance = EnemyFocus.PlayerDistance;
 
             ReadHealth(found, out _health, out _maxHealth);
             float fraction = BarPolicy.FillFraction(_health, _maxHealth);
             _ghost = BarPolicy.GhostDecay(Mathf.Max(_ghost, fraction), fraction, delta);
+            // Real death seen while focus is still held; the game's own OnDead/InstantDead hook normally freezes first.
+            if (_lastAliveHealth > 0f && _health <= 0f && _maxHealth > 0f) ObserveDeath(found);
+            _lastAliveHealth = _health;
         }
         catch (Exception error)
         {
@@ -231,8 +317,17 @@ internal static class EnemyBar
 
     internal static void Draw()
     {
-        float alpha = BarPolicy.AlphaFor(_haveTarget, _shownFor, _lostFor);
-        if (!BarPolicy.ShouldDraw(_haveTarget, _hasAnchor, alpha)) return;
+        float now = Time.unscaledTime;
+        // 1.2.38: a frozen kill frame runs its own 0.30 s hold + 0.15 s fade. It must NOT be governed by the ordinary
+        // loss fade, which finishes at 0.35 s and would cut the frozen frame short.
+        bool frozenFrame = _freezes.Frozen;
+        float deathAlpha = frozenFrame ? BarPolicy.DeathAlpha(now - _deathAt) : 0f;
+        float alpha = frozenFrame ? deathAlpha : BarPolicy.AlphaFor(_haveTarget, _shownFor, _lostFor);
+        if (frozenFrame)
+        {
+            if (deathAlpha <= 0.002f) return;
+        }
+        else if (!BarPolicy.ShouldDraw(_haveTarget, _hasAnchor, alpha)) return;
 
         int width = Screen.width, height = Screen.height;
         if (width <= 0 || height <= 0) return;
@@ -248,23 +343,60 @@ internal static class EnemyBar
             Color yellowFillColor = ConfigColor(Plugin.EnemyBarFillYellowColor, ref _fillYellowColorSource, ref _fillYellowColor, DefaultFillYellow);
             Color redFillColor = ConfigColor(Plugin.EnemyBarFillRedColor, ref _fillRedColorSource, ref _fillRedColor, DefaultFillRed);
 
-            float barWidth = BarPolicy.Width(Plugin.EnemyBarWidth.Value, height, width);
+            float barWidth = frozenFrame ? _deathBarWidth : BarPolicy.Width(Plugin.EnemyBarWidth.Value, height, width);
             float barHeight = BarPolicy.Height(Plugin.EnemyBarHeight.Value, height);
             float opacity = BarPolicy.Opacity(Plugin.EnemyBarOpacity.Value) * alpha;
             float offset = BarPolicy.VerticalOffset(Plugin.EnemyBarVerticalOffset.Value);
-
-            if (!TryResolveAnchor(width, height, offset, out float centreX, out float topY)) return;
-            topY = BarPolicy.AnchorY(topY, height, Plugin.EnemyBarMinScreenFraction.Value, Plugin.EnemyBarMaxScreenFraction.Value);
-            centreX = BarPolicy.AnchorX(centreX, barWidth, width, height);
-            if (_haveTarget)
+            float scale = BarPolicy.ResolutionScale(height);
+            int nameFont = Mathf.RoundToInt(BarPolicy.NumberSize(
+                Plugin.EnemyBarNumberSize != null ? Plugin.EnemyBarNumberSize.Value : BarPolicy.DefaultNumberSize, height));
+            int noteFont = BarPolicy.NoteFontPixels(nameFont);
+            int staggerFont = BarPolicy.StaggerFontPixels(
+                Plugin.EnemyBarNumberSize != null ? Plugin.EnemyBarNumberSize.Value : BarPolicy.DefaultNumberSize, height);
+            bool showName = Plugin.EnemyBarShowName == null || Plugin.EnemyBarShowName.Value;
+            bool showWeakspotPart = Plugin.EnemyBarShowWeakspotPart == null || Plugin.EnemyBarShowWeakspotPart.Value;
+            bool showNumbers = Plugin.EnemyBarShowNumbers == null || Plugin.EnemyBarShowNumbers.Value;
+            bool showStaggerLine = Plugin.EnemyBarShowStaggerLine == null || Plugin.EnemyBarShowStaggerLine.Value;
+            // The frozen kill frame owns its own strings; a live frame rebuilds them from the current target only when a
+            // displayed value changed.
+            if (!frozenFrame)
             {
-                _anchorX = centreX;
-                _anchorY = topY;
-                _hasAnchor = true;
+                string targetTag = BarPolicy.SelectEnemyTag(_glueMode, showWeakspotPart, _weakspotPart, _foamTag);
+                EnsureLabel(showName, showName && targetTag.Length > 0, showNumbers, targetTag);
             }
 
-            var rect = new Rect(centreX - barWidth * 0.5f, topY, barWidth, barHeight);
-            float fraction = BarPolicy.FillFraction(_health, _maxHealth);
+            // One height per row style and one shared gap, so the block the placement measures is exactly the block that
+            // is painted. An absent row (hidden name/numbers/stagger, or a frozen frame with no note) takes no gap.
+            float gap = BarPolicy.RowGap(height);
+            float nameRowHeight = nameFont + 8f * scale;
+            float noteRowHeight = noteFont + 8f * scale;
+            // The widest row AND the stagger row's line plan are measured ONCE here, and the block is then built from that
+            // same result: a wrapped stagger row can never be taller on screen than the space that was reserved for it.
+            bool hasStagger = !frozenFrame && _haveTarget && showStaggerLine && _labelStagger.Length > 0;
+            float columnWidth = MeasureColumn(barWidth, nameFont, staggerFont, 6f * scale, hasStagger, width, height);
+            BarPolicy.BarRows rows = BarPolicy.StackRows(barHeight,
+                _labelDistance.Length > 0 ? noteRowHeight : 0f,
+                _labelName.Length > 0 ? nameRowHeight : 0f,
+                _labelNumbers.Length > 0 ? nameRowHeight : 0f,
+                _statusHeight,
+                gap);
+
+            if (!TryResolveLayout(width, height, barWidth, columnWidth, barHeight, rows, offset, out Rect bar)) return;
+            if (!frozenFrame)
+            {
+                // The rect this frame is drawn in: the loss fade replays it, and a death that lands after the column
+                // really reached the screen freezes exactly this rect. The IDENTITY is recorded at the END of this
+                // method, after the paint - a rect that never made it to the screen is not evidence.
+                _anchorX = bar.center.x;
+                _anchorY = bar.y;
+                _hasAnchor = true;
+                _lastBarX = bar.x;
+                _lastBarY = bar.y;
+                _lastBarWidth = bar.width;
+                _lastBarHeight = bar.height;
+            }
+
+            float fraction = frozenFrame ? 0f : BarPolicy.FillFraction(_health, _maxHealth);
             float healthRatio = KillPolicy.IsFinite(_health) && KillPolicy.IsFinite(_maxHealth) && _maxHealth > 0f
                 ? Mathf.Clamp01(_health / _maxHealth) : float.NaN;
             float yellowThreshold = Plugin.EnemyBarYellowThresholdPercent != null
@@ -274,33 +406,35 @@ internal static class EnemyBar
             BarPolicy.HealthBand band = BarPolicy.HealthColorBand(healthRatio, yellowThreshold, redThreshold);
             Color fillColor = band == BarPolicy.HealthBand.Red ? redFillColor
                 : band == BarPolicy.HealthBand.Yellow ? yellowFillColor : baseFillColor;
-            float ghost = Mathf.Clamp(_ghost, fraction, 1f);
+            // A killed enemy shows 0 health and no trailing ghost: the frozen frame states the fact, it does not animate it.
+            float ghost = frozenFrame ? 0f : Mathf.Clamp(_ghost, fraction, 1f);
             float edge = Mathf.Max(1f, Mathf.Round(barHeight * 0.36f));
 
-            Fill(new Rect(rect.x - edge, rect.y - edge, rect.width + edge * 2f, rect.height + edge * 2f),
+            Fill(new Rect(bar.x - edge, bar.y - edge, bar.width + edge * 2f, bar.height + edge * 2f),
                 WithAlpha(border, BarPolicy.BorderAlpha * opacity));
-            Fill(rect, WithAlpha(track, BarPolicy.TrackAlpha * opacity));
+            Fill(bar, WithAlpha(track, BarPolicy.TrackAlpha * opacity));
             if (ghost > fraction)
-                Fill(new Rect(rect.x, rect.y, rect.width * ghost, rect.height),
+                Fill(new Rect(bar.x, bar.y, bar.width * ghost, bar.height),
                     WithAlpha(ghostColor, BarPolicy.GhostAlpha * opacity));
             if (fraction > 0f)
-                Fill(new Rect(rect.x, rect.y, rect.width * fraction, rect.height),
+                Fill(new Rect(bar.x, bar.y, bar.width * fraction, bar.height),
                     WithAlpha(fillColor, BarPolicy.FillAlpha * opacity));
 
             for (int i = 1; i < BarPolicy.Segments; i++)
             {
                 float tick = BarPolicy.TickFraction(i, BarPolicy.Segments);
                 if (tick < 0f) continue;
-                Fill(new Rect(rect.x + rect.width * tick, rect.y, edge, rect.height),
+                Fill(new Rect(bar.x + bar.width * tick, bar.y, edge, bar.height),
                     WithAlpha(border, BarPolicy.TickAlpha * opacity));
             }
-            DrawFocusOutline(rect, edge, barHeight, opacity);
+            // No focus outline on a frozen frame: the crosshair is no longer on a live enemy.
+            if (!frozenFrame) DrawFocusOutline(bar, edge, barHeight, opacity);
+            DrawLabel(bar, rows, width, height, opacity, border);
 
-            DrawLabel(rect, width, height, opacity, border);
-            // 1.2.22: one extra row UNDER the bar. It is drawn after every existing element, with its own
-            // style/content/colour, and the method restores nothing globally: the caller's GUI.color is put
-            // back by the finally block, exactly as before.
-            DrawStaggerRow(rect, width, height, opacity, border);
+            DrawStaggerRow(bar, rows, width, height, opacity, border);
+            // 1.2.38: the drawn-frame record is written only NOW, once the column really reached the screen. A frame that
+            // never got painted (an exception in this method, an unusable frame) may not authorise a later freeze.
+            if (!frozenFrame) _freezes.RecordDrawn(_lastTargetPointer, _targetId);
         }
         catch (Exception error) { Warn("draw", error.Message); }
         finally { GUI.color = previous; }
@@ -357,143 +491,113 @@ internal static class EnemyBar
         }
     }
 
-    private static bool TryResolveAnchor(int width, int height, float offset, out float centreX, out float topY)
+    // 1.2.38: the whole COLUMN is placed now, not the 5 px bar. Head mode asks BarPolicy.PlaceBlock for a placement
+    // against the projected head top (above the head when it fits, beside the head point when it does not, hidden when
+    // neither works), Screen mode keeps its configured fixed anchor, and a lost target keeps replaying the cached anchor
+    // through the fade-out exactly as before. No scene scan, one camera read, one head projection.
+    private static bool TryResolveLayout(int width, int height, float barWidth, float columnWidth, float barHeight,
+        BarPolicy.BarRows rows, float offset, out Rect bar)
     {
-        centreX = 0f;
-        topY = 0f;
+        bar = default;
+        if (_freezes.Frozen)
+        {
+            if (_deathBarWidth <= 0f || _deathBarHeight <= 0f) return false;
+            bar = new Rect(_deathBarX, _deathBarY, _deathBarWidth, _deathBarHeight);
+            return true;
+        }
         if (_haveTarget && _target != null)
         {
             if (!BarPolicy.IsHeadMode(Plugin.EnemyBarAnchor.Value))
             {
-                centreX = width * 0.5f;
-                topY = BarPolicy.ScreenAnchorY(Plugin.EnemyBarScreenAnchor.Value, height) + offset;
+                float top = BarPolicy.ScreenAnchorY(Plugin.EnemyBarScreenAnchor.Value, height) + offset;
+                top = BarPolicy.AnchorY(top, height, Plugin.EnemyBarMinScreenFraction.Value, Plugin.EnemyBarMaxScreenFraction.Value);
+                float centre = BarPolicy.AnchorX(width * 0.5f, columnWidth, width, height);
+                _placement = BarPolicy.BarPlacement.Above;
+                bar = new Rect(centre - barWidth * 0.5f, top, barWidth, barHeight);
                 return true;
             }
             try
             {
                 Camera camera = CameraManager.GetCurrentCamera();
-                if (camera == null) return false;
-                if (!EnemyFocus.TryGetHeadWorld(_target, BarPolicy.HeadOffset(Plugin.EnemyBarHeadOffset.Value), out Vector3 world)) return false;
-                Vector3 screen = camera.WorldToScreenPoint(world);
-                if (screen.z <= 0.1f) return false;
-                centreX = screen.x;
-                topY = height - screen.y + offset;
+                if (camera == null) return UnusableFrame();
+                // The column is placed against the enemy's PROJECTED SILHOUETTE, so a wide shoulder or a tall head is part
+                // of the footprint the placement has to clear. The head point is only a fallback, and PlaceBlock refuses a
+                // side placement derived from it - a point has no width, and that is how the old placement stood on a
+                // shoulder while looking correct in a screenshot of the head.
+                BarPolicy.ScreenBox target;
+                if (!EnemyFocus.TryGetScreenBox(_target, camera, BarPolicy.HeadOffset(Plugin.EnemyBarHeadOffset.Value),
+                        out target))
+                {
+                    if (!EnemyFocus.TryGetHeadWorld(_target, BarPolicy.HeadOffset(Plugin.EnemyBarHeadOffset.Value), out Vector3 headWorld))
+                        return UnusableFrame();
+                    Vector3 headScreen = camera.WorldToScreenPoint(headWorld);
+                    if (headScreen.z <= 0.1f) return UnusableFrame();
+                    target = BarPolicy.HeadPointBox(headScreen.x, height - headScreen.y);
+                }
+                BarPolicy.BlockPlacement placement = BarPolicy.PlaceBlock(_placement, target, columnWidth, rows,
+                    width, height, Plugin.EnemyBarMinScreenFraction.Value, Plugin.EnemyBarMaxScreenFraction.Value, offset);
+                _placement = placement.Mode;
+                if (placement.Mode == BarPolicy.BarPlacement.Hidden)
+                {
+                    // No trustworthy placement this frame (no contour, or no room anywhere): the column is not on screen,
+                    // so it also stops being freezable - a death right after Hidden must not restore an older position.
+                    return UnusableFrame();
+                }
+                bar = new Rect(placement.Left + (placement.Width - barWidth) * 0.5f, placement.Top + rows.BarY,
+                    barWidth, barHeight);
                 return true;
             }
-            catch { return false; }
+            catch { return UnusableFrame(); }
         }
         if (!_hasAnchor) return false;
-        centreX = _anchorX;
-        topY = _anchorY;
+        bar = new Rect(_anchorX - barWidth * 0.5f, _anchorY, barWidth, barHeight);
         return true;
     }
 
-    private static void DrawLabel(Rect bar, int screenWidth, int screenHeight, float opacity, Color shadowColor)
+    // MeasureColumn prepares both text rows before the entire silhouette footprint is placed.
+    private static void DrawLabel(Rect bar, BarPolicy.BarRows rows, int screenWidth, int screenHeight, float opacity,
+        Color shadowColor)
     {
-        _nameOriginValid = false;
-        _nameOriginX = 0f;
-        bool showName = Plugin.EnemyBarShowName == null || Plugin.EnemyBarShowName.Value;
-        bool showWeakspotPart = Plugin.EnemyBarShowWeakspotPart == null || Plugin.EnemyBarShowWeakspotPart.Value;
-        bool showNumbers = Plugin.EnemyBarShowNumbers == null || Plugin.EnemyBarShowNumbers.Value;
-        string targetTag = BarPolicy.SelectEnemyTag(_glueMode, showWeakspotPart, _weakspotPart, _foamTag);
-        bool showPart = showName && targetTag.Length > 0;
-        EnsureLabel(showName, showPart, showNumbers, targetTag);
-        if (_labelName.Length == 0 && _labelPart.Length == 0 && _labelNumbers.Length == 0) return;
-
         float scale = BarPolicy.ResolutionScale(screenHeight);
-        int font = Mathf.RoundToInt(BarPolicy.NumberSize(Plugin.EnemyBarNumberSize.Value, screenHeight));
-        int minFont = Mathf.Max(7, Mathf.RoundToInt(8f * scale));
-        SetFontSize(font);
-        NameContent.text = _labelName;
-        PartContent.text = _labelPart;
-        NumbersContent.text = _labelNumbers;
-
-        float padding = 7f * scale;
-        float spacing = 6f * scale;
-        float margin = 6f * scale;
-        float maxWidth = Mathf.Max(1f, screenWidth - margin * 2f);
-        float nameWidth = Measure(NameContent, _nameStyle);
-        float partWidth = Measure(PartContent, _weakspotStyle);
-        float numberWidth = Measure(NumbersContent, _numbersStyle);
-        float required = BarPolicy.HeaderWidth(0f, nameWidth, partWidth, numberWidth, padding, spacing, float.PositiveInfinity);
-
-        while (required > maxWidth && _nameStyle.fontSize > minFont)
-        {
-            SetFontSize(_nameStyle.fontSize - 1);
-            nameWidth = Measure(NameContent, _nameStyle);
-            partWidth = Measure(PartContent, _weakspotStyle);
-            numberWidth = Measure(NumbersContent, _numbersStyle);
-            required = BarPolicy.HeaderWidth(0f, nameWidth, partWidth, numberWidth, padding, spacing, float.PositiveInfinity);
-        }
-
-        if (nameWidth > 0f && required > maxWidth)
-        {
-            float fixedWidth = partWidth + numberWidth + padding * 2f;
-            int fixedSegments = (partWidth > 0f ? 1 : 0) + (numberWidth > 0f ? 1 : 0);
-            float availableName = Mathf.Max(0f, maxWidth - fixedWidth - Mathf.Max(0, fixedSegments) * spacing);
-            int maxChars = _labelName.Length;
-            while (maxChars > 1 && nameWidth > availableName)
-            {
-                maxChars--;
-                NameContent.text = BarPolicy.TrimName(_name, maxChars);
-                nameWidth = Measure(NameContent, _nameStyle);
-            }
-        }
-
+        float axis = bar.center.x;
         Color nameColor = ConfigColor(Plugin.EnemyBarNameColor, ref _nameColorSource, ref _nameColor, DefaultText);
+        Color numbersColor = ConfigColor(Plugin.EnemyBarHealthTextColor, ref _healthTextColorSource, ref _healthTextColor, DefaultText);
+        if (_distanceWidth > 0 && rows.DistanceHeight > 0)
+            DrawLabelText(DistanceContent, new Rect(BarPolicy.CenterRowX(axis, _distanceWidth, screenWidth, screenHeight),
+                bar.y + rows.DistanceY - rows.BarY, _distanceWidth, rows.DistanceHeight), _weakspotStyle,
+                WithAlpha(nameColor, 0.85f), shadowColor, opacity, scale);
+
+        // Centre the two measured fields together, independently of the status row below.
+        BarPolicy.CenterHeader(axis, _nameWidth, _healthWidth, _rowSpacing, screenWidth, screenHeight,
+            out float nameX, out float healthX);
+        if (_nameWidth > 0f)
+            DrawLabelText(NameContent, new Rect(nameX, bar.y + rows.NameY - rows.BarY, _nameWidth, rows.NameHeight),
+                _nameStyle, nameColor, shadowColor, opacity, scale);
+        if (_healthWidth > 0f)
+            DrawLabelText(NumbersContent, new Rect(healthX, bar.y + rows.HealthY - rows.BarY,
+                _healthWidth, rows.HealthHeight), _numbersStyle, numbersColor, shadowColor, opacity, scale);
+
+        if (_partWidth <= 0f || rows.StaggerHeight <= 0f) return;
+        bool showParts = Plugin.EnemyBarShowWeakspotPart == null || Plugin.EnemyBarShowWeakspotPart.Value;
+        string tag = BarPolicy.SelectEnemyTag(_glueMode, showParts, _weakspotPart, _foamTag);
+        if (!string.Equals(_labelPart, tag, StringComparison.Ordinal)) return;
         Color partColor = _glueMode ? DefaultCfoamTag
             : ConfigColor(Plugin.EnemyBarWeakspotColor, ref _weakspotColorSource, ref _weakspotColor, DefaultWeakspot);
-        Color numbersColor = ConfigColor(Plugin.EnemyBarHealthTextColor, ref _healthTextColorSource, ref _healthTextColor, DefaultText);
-        numberWidth = Measure(NumbersContent, _numbersStyle);
-        float rowWidth = BarPolicy.HeaderWidth(bar.width, nameWidth, partWidth, numberWidth, padding, spacing, maxWidth);
-        var row = new Rect(bar.center.x - rowWidth * 0.5f, bar.y - (_nameStyle.fontSize + 8f * scale) - 2f * scale, rowWidth, _nameStyle.fontSize + 8f * scale);
-        row.x = Mathf.Clamp(row.x, margin, Mathf.Max(margin, screenWidth - margin - rowWidth));
-        row.y = Mathf.Max(row.y, 4f * scale);
-
-        float left = row.x + padding;
-        if (NameContent.text.Length > 0)
-        {
-            var nameRect = new Rect(left, row.y, nameWidth + scale, row.height);
-            _nameOriginX = TextOriginX(nameRect, _nameStyle, nameWidth);
-            _nameOriginValid = true;
-            DrawLabelText(NameContent, nameRect, _nameStyle, nameColor, shadowColor, opacity, scale);
-            left += nameWidth + (PartContent.text.Length > 0 ? spacing : 0f);
-        }
-        if (PartContent.text.Length > 0)
-            DrawLabelText(PartContent, new Rect(left, row.y, partWidth + scale, row.height), _weakspotStyle, partColor, shadowColor, opacity, scale);
-        if (NumbersContent.text.Length > 0)
-        {
-            float numberX = row.xMax - padding - numberWidth;
-            DrawLabelText(NumbersContent, new Rect(numberX, row.y, numberWidth + scale, row.height), _numbersStyle, numbersColor, shadowColor, opacity, scale);
-        }
+        float left = BarPolicy.CenterRowX(axis, _partStacked ? _partWidth : _statusWidth, screenWidth, screenHeight);
+        float rowY = bar.y + rows.StaggerY - rows.BarY;
+        DrawLabelText(PartContent, new Rect(left, rowY, _partWidth, _partHeight), _weakspotStyle, partColor, shadowColor, opacity, scale);
     }
 
-    // 1.2.23: one text-origin calculation shared by the name and the green row. GUIStyle.CalcSize only says how wide
-    // the glyphs are; the real first glyph also includes the rect origin, alignment and the style's padding/offset.
-    // A style with a centred rect but left-aligned text would NOT start at the rect centre, so both facts are used.
-    private static float TextOriginX(Rect rect, GUIStyle style, float contentWidth)
-        => BarPolicy.TextOriginX(rect.x, rect.width, contentWidth, style.padding.left, style.padding.right,
-            style.contentOffset.x, AlignmentCode(style.alignment));
-
-    private static int AlignmentCode(TextAnchor anchor)
-    {
-        switch (anchor)
-        {
-            case TextAnchor.UpperCenter:
-            case TextAnchor.MiddleCenter:
-            case TextAnchor.LowerCenter:
-                return BarPolicy.TextAlignCenter;
-            case TextAnchor.UpperRight:
-            case TextAnchor.MiddleRight:
-            case TextAnchor.LowerRight:
-                return BarPolicy.TextAlignRight;
-            default:
-                return BarPolicy.TextAlignLeft;
-        }
-    }
-
+    // Rebuilds the four cached strings only when a displayed value really changed. The distance line has its own cache
+    // keyed on the printed 0.1 m step, so following a moving enemy allocates nothing until that step changes.
     private static void EnsureLabel(bool showName, bool showPart, bool showNumbers, string targetTag)
     {
+        int decimetres = showName ? BarPolicy.DistanceDecimetres(_distance) : -1;
+        if (decimetres != _distanceDecimetres)
+        {
+            _distanceDecimetres = decimetres;
+            _labelDistance = decimetres < 0 ? string.Empty : BarPolicy.DistanceText(decimetres);
+        }
         int health = BarPolicy.DisplayValue(_health);
         int maxHealth = BarPolicy.DisplayValue(_maxHealth);
         if (health == _labelHealth && maxHealth == _labelMaxHealth &&
@@ -513,40 +617,186 @@ internal static class EnemyBar
         _labelNumbers = showNumbers ? BarPolicy.Readout(_health, _maxHealth) : string.Empty;
     }
 
-    private static void EnsureStyles()
+    private static void InvalidateStyles()
     {
-        if (_nameStyle != null) return;
-        _nameStyle = new GUIStyle(GUI.skin.label)
-        {
-            alignment = TextAnchor.MiddleLeft,
-            fontStyle = FontStyle.Bold,
-            clipping = TextClipping.Clip,
-            richText = false
-        };
-        _weakspotStyle = new GUIStyle(_nameStyle);
-        _numbersStyle = new GUIStyle(GUI.skin.label)
-        {
-            alignment = TextAnchor.MiddleRight,
-            fontStyle = FontStyle.Normal,
-            clipping = TextClipping.Clip,
-            richText = false
-        };
-        // 1.2.23: the row starts at the monster name's real first glyph, so it is left-aligned and inherits the name
-        // style's padding/content offset. Its rect is placed from that origin - never a centred rect.
-        _staggerStyle = new GUIStyle(_nameStyle)
-        {
-            alignment = TextAnchor.MiddleLeft,
-            fontStyle = FontStyle.Normal,
-            wordWrap = false
-        };
+        _nameStyle = _weakspotStyle = _numbersStyle = _staggerStyle = null;
     }
 
+    private static bool StylesReady()
+        => _nameStyle != null && _weakspotStyle != null && _numbersStyle != null && _staggerStyle != null;
+
+    // One GUIStyle per call so KillHud.OnGUI can warm the bar on frames where the card styles did no work.
+    // Draw still calls EnsureStyles, which builds every remaining style in the same frame (active target fallback).
+    internal static void PrepareNextStyle()
+    {
+        if (Plugin.Enabled == null || !Plugin.Enabled.Value ||
+            Plugin.EnemyBarEnabled == null || !Plugin.EnemyBarEnabled.Value) return;
+        if (StylesReady()) return;
+        BuildNextStyle();
+    }
+
+    private static void EnsureStyles()
+    {
+        while (BuildNextStyle()) { }
+    }
+
+    private static bool BuildNextStyle()
+    {
+        if (_nameStyle == null)
+        {
+            _nameStyle = new GUIStyle(GUI.skin.label)
+            {
+                alignment = TextAnchor.MiddleLeft,
+                fontStyle = FontStyle.Bold,
+                clipping = TextClipping.Clip,
+                richText = false, wordWrap = false, padding = new RectOffset(0, 0, 0, 0), contentOffset = Vector2.zero
+            };
+            return true;
+        }
+        if (_weakspotStyle == null)
+        {
+            _weakspotStyle = new GUIStyle(_nameStyle);
+            return true;
+        }
+        if (_numbersStyle == null)
+        {
+            _numbersStyle = new GUIStyle(GUI.skin.label)
+            {
+                alignment = TextAnchor.MiddleRight,
+                fontStyle = FontStyle.Normal,
+                clipping = TextClipping.Clip,
+                richText = false, wordWrap = false, padding = new RectOffset(0, 0, 0, 0), contentOffset = Vector2.zero
+            };
+            return true;
+        }
+        if (_staggerStyle == null)
+        {
+            // Status text shares a baseline but each style retains its own colour.
+            _staggerStyle = new GUIStyle(_nameStyle)
+            {
+                alignment = TextAnchor.MiddleLeft,
+                fontStyle = FontStyle.Normal,
+                wordWrap = false
+            };
+            return true;
+        }
+        return false;
+    }
+
+    // The distance and secondary tag are one step smaller than the header.
     private static void SetFontSize(int size)
     {
         _nameStyle.fontSize = size;
-        _weakspotStyle.fontSize = size;
+        _weakspotStyle.fontSize = BarPolicy.NoteFontPixels(size);
         _numbersStyle.fontSize = size;
         if (_staggerStyle != null) _staggerStyle.fontSize = size;
+    }
+
+    // Header and status content share the same width used for placement. Each optional field can be absent.
+    private static float MeasureColumn(float barWidth, int baseFont, int staggerFont, float spacing, bool withStagger,
+        int screenWidth, int screenHeight)
+    {
+        SetFontSize(baseFont);
+        NameContent.text = _labelName;
+        PartContent.text = _labelPart;
+        NumbersContent.text = _labelNumbers;
+        DistanceContent.text = _labelDistance;
+        float scale = BarPolicy.ResolutionScale(screenHeight);
+        float limit = Mathf.Max(1f, screenWidth - 28f * scale);
+        _rowSpacing = spacing;
+        float headerLimit = _labelNumbers.Length > 0 ? Mathf.Min(limit, barWidth) : limit;
+        int minFont = BarPolicy.StaggerMinFontPixels(screenHeight);
+        while (_nameStyle.fontSize > minFont && BarPolicy.JoinedWidth(Measure(NameContent, _nameStyle),
+            Measure(NumbersContent, _numbersStyle), spacing) > headerLimit) SetFontSize(_nameStyle.fontSize - 1);
+        _healthWidth = Mathf.Min(headerLimit, Measure(NumbersContent, _numbersStyle));
+        _nameWidth = Measure(NameContent, _nameStyle);
+        if (_nameWidth > 0f && BarPolicy.JoinedWidth(_nameWidth, _healthWidth, spacing) > headerLimit)
+        {
+            float allowed = Mathf.Max(0f, headerLimit - _healthWidth - (_healthWidth > 0 ? spacing : 0f));
+            string language = Plugin.Language != null ? Plugin.Language.Value : "zh";
+            string suffix = _freezes.Frozen ? BarPolicy.DeathSuffix(language) : string.Empty;
+            for (int length = Math.Min(64, _labelName.Length); length > 0 && _nameWidth > allowed; length--)
+            {
+                string trimmed = BarPolicy.TrimName(_name, length);
+                NameContent.text = _freezes.Frozen ? BarPolicy.DeathName(trimmed, language) : trimmed;
+                _nameWidth = Measure(NameContent, _nameStyle);
+            }
+            if (_nameWidth > allowed) { NameContent.text = suffix; _nameWidth = Mathf.Min(allowed, Measure(NameContent, _nameStyle)); }
+        }
+        _distanceWidth = Measure(DistanceContent, _weakspotStyle);
+        _partWidth = Measure(PartContent, _weakspotStyle);
+        _partHeight = _partWidth > 0f ? _weakspotStyle.fontSize + 8f * scale : 0f;
+        _staggerLayout = default;
+        float green = 0f;
+        if (withStagger) BuildStaggerLayout(staggerFont, screenWidth, screenHeight, ref green);
+        float combined = BarPolicy.JoinedWidth(_partWidth, green, spacing);
+        _partStacked = _partWidth > 0f && green > 0f && (_staggerLayout.Lines > 1 || combined > limit);
+        _statusWidth = _partStacked ? Mathf.Max(_partWidth, green) : combined;
+        if (!_partStacked && _partWidth > 0) _partHeight = Mathf.Max(_partHeight, _staggerLayout.Height);
+        _statusHeight = _partStacked ? _partHeight + _staggerLayout.Height : Mathf.Max(_partHeight, _staggerLayout.Height);
+        return BarPolicy.ColumnWidth(barWidth, _nameWidth, _statusWidth, _distanceWidth, _healthWidth, spacing);
+    }
+
+    // The single stagger-row layout pass: line count, per-line text and width, font size and total height. A normal row
+    // is one line at the configured size and allocates nothing (the token strings are cached on the 0.35 s refresh, and
+    // ClampToWidth only builds a substring when a value is genuinely too long). Only an abnormal value shrinks/wraps.
+    private static void BuildStaggerLayout(int baseFont, int screenWidth, int screenHeight, ref float column)
+    {
+        int count = _staggerTokenCount;
+        if (count == 0) return;
+        if (_staggerStyle == null || screenWidth <= 0 || screenHeight <= 0) return;
+        if (string.IsNullOrEmpty(_labelStagger)) return;
+        float scale = BarPolicy.ResolutionScale(screenHeight);
+        int minFont = BarPolicy.StaggerMinFontPixels(screenHeight);
+        float margin = BarPolicy.StaggerRowMargin(screenHeight);
+        float available = Mathf.Min(BarPolicy.StaggerAvailableWidth(margin, screenWidth, screenHeight), screenWidth - 28f * scale);
+        if (available <= 0f) return;
+        string full = _labelStagger;
+        int font = baseFont;
+        while (font > minFont && MeasureAt(full, font) > available) font--;
+        float fullWidth = MeasureAt(full, font);
+        float widestToken = 0f;
+        for (int i = 0; i < count; i++)
+        {
+            float measured = MeasureAt(_staggerTokens[i], font);
+            if (measured > widestToken) widestToken = measured;
+        }
+        float firstLineWidth = count > 2
+            ? MeasureAt(_firstPair, font)
+            : fullWidth;
+        int planned = BarPolicy.StaggerRows(available, fullWidth, firstLineWidth, widestToken, count);
+        int lines;
+        if (planned <= 1)
+        {
+            lines = 1;
+            StaggerLines[0] = ClampToWidth(full, font, available);
+        }
+        else if (planned == 2 && count > 2)
+        {
+            lines = 2;
+            StaggerLines[0] = ClampToWidth(_firstPair, font, available);
+            StaggerLines[1] = ClampToWidth(_staggerTokens[2], font, available);
+        }
+        else
+        {
+            lines = Math.Min(count, BarPolicy.MaxStaggerTokens);
+            for (int i = 0; i < lines; i++) StaggerLines[i] = ClampToWidth(_staggerTokens[i], font, available);
+        }
+        float widestLine = 0f;
+        for (int i = 0; i < lines; i++)
+        {
+            float measured = MeasureAt(StaggerLines[i], font);
+            _staggerWidths[i] = measured;
+            if (measured > widestLine) widestLine = measured;
+        }
+        if (widestLine <= 0f) return;
+        float lineHeight = font + 8f * scale;
+        _staggerLayout.Visible = true;
+        _staggerLayout.Lines = lines;
+        _staggerLayout.Font = font;
+        _staggerLayout.LineHeight = lineHeight;
+        _staggerLayout.Height = lineHeight * lines;
+        if (widestLine > column) column = widestLine;
     }
 
     private static float Measure(GUIContent content, GUIStyle style)
@@ -585,93 +835,37 @@ internal static class EnemyBar
         GUI.color = color;
         GUI.DrawTexture(rect, Texture2D.whiteTexture);
     }
-    // 1.2.23/1.2.25: one row directly under the bar, LEFT-ANCHORED to the monster name's real first glyph (or to the
-    // health bar's left edge when ShowName is off). It reuses the existing shadow and fade alpha through
-    // DrawLabelText, owns its font size, scales down before wrapping, wraps at group boundaries and clamps a
-    // still-too-wide token with a visible ellipsis. 1.2.25: an item without a confirmable value is OMITTED, so a row with
-    // no item is not drawn at all (no empty line and no height reserved under the bar), the wrap plan can never produce
-    // an empty line, and the row is only ever painted for a LIVE target - during the bar's fade-out after the target was
-    // lost there is no enemy behind the numbers any more, so the green row disappears immediately instead of lingering
-    // with the previous target's values.
-    private static void DrawStaggerRow(Rect bar, int screenWidth, int screenHeight, float opacity, Color shadowColor)
+    // Use the measured status row. Wrapped lines are centred separately below the weakspot or foam tag.
+    private static void DrawStaggerRow(Rect bar, BarPolicy.BarRows rows, int screenWidth, int screenHeight, float opacity,
+        Color shadowColor)
     {
         if (Plugin.EnemyBarShowStaggerLine != null && !Plugin.EnemyBarShowStaggerLine.Value) return;
-        // No live target: nothing to describe. Nothing is drawn and no space is taken.
+        // No live target: nothing to describe. A frozen kill frame has already dropped the plan, so the row cannot linger
+        // next to the "已击杀" line.
         if (!_haveTarget) return;
-        // Nothing to show means nothing is drawn: no dash, no placeholder and no space taken.
+        // Nothing planned means nothing is drawn: no dash, no placeholder and no space taken.
         if (string.IsNullOrEmpty(_labelStagger) || _staggerStyle == null) return;
+        if (!_staggerLayout.Visible) return;
         if (screenWidth <= 0 || screenHeight <= 0) return;
         float scale = BarPolicy.ResolutionScale(screenHeight);
-        int baseFont = BarPolicy.StaggerFontPixels(
-            Plugin.EnemyBarNumberSize != null ? Plugin.EnemyBarNumberSize.Value : BarPolicy.DefaultNumberSize, screenHeight);
-        int minFont = BarPolicy.StaggerMinFontPixels(screenHeight);
-        bool showName = Plugin.EnemyBarShowName == null || Plugin.EnemyBarShowName.Value;
-        float targetLeft = showName && _nameOriginValid ? _nameOriginX : bar.x;
-        float available = BarPolicy.StaggerAvailableWidth(targetLeft, screenWidth, screenHeight);
-        if (available <= 0f)
-        {
-            targetLeft = BarPolicy.StaggerRowMargin(screenHeight);
-            available = BarPolicy.StaggerAvailableWidth(targetLeft, screenWidth, screenHeight);
-            if (available <= 0f) return;
-        }
-
-        string language = _partLanguage ?? "zh";
-        BarPolicy.StaggerTokens(_stagger, language, out string limbToken, out string torsoToken, out string normalToken);
-        int count = 0;
-        if (limbToken.Length > 0) StaggerLines[count++] = limbToken;
-        if (torsoToken.Length > 0) StaggerLines[count++] = torsoToken;
-        if (normalToken.Length > 0) StaggerLines[count++] = normalToken;
-        if (count == 0) return;
-        // _labelStagger is exactly the concatenation of the present tokens, so the single-line text is reused instead of
-        // being rebuilt every frame.
-        string full = _labelStagger;
-        int font = baseFont;
-        while (font > minFont && MeasureAt(full, font) > available) font--;
-        float fullWidth = MeasureAt(full, font);
-        float widest = 0f;
-        for (int i = 0; i < count; i++)
-        {
-            float measured = MeasureAt(StaggerLines[i], font);
-            if (measured > widest) widest = measured;
-        }
-        float firstLineWidth = count > 2 ? MeasureAt(StaggerLines[0] + StaggerLines[1], font) : fullWidth;
-        int rows = BarPolicy.StaggerRows(available, fullWidth, firstLineWidth, widest, count);
-        int lines = count;
-        if (rows <= 1)
-        {
-            StaggerLines[0] = full;
-            lines = 1;
-        }
-        else if (rows == 2 && count > 2)
-        {
-            string head = StaggerLines[0] + StaggerLines[1];
-            StaggerLines[0] = head;
-            StaggerLines[1] = StaggerLines[2];
-            lines = 2;
-        }
-        float width = 0f;
-        for (int i = 0; i < lines; i++)
-        {
-            StaggerLines[i] = ClampToWidth(StaggerLines[i], font, available);
-            float measured = MeasureAt(StaggerLines[i], font);
-            if (measured > width) width = measured;
-        }
-
-        _staggerStyle.fontSize = font;
-        float rowHeight = font + 8f * scale;
-        float totalHeight = rowHeight * lines;
-        float y = BarPolicy.StaggerRowY(bar.yMax, screenHeight);
-        float bottom = screenHeight - BarPolicy.StaggerRowMargin(screenHeight);
-        if (y + totalHeight > bottom) y = Mathf.Max(bar.yMax + 1f, bottom - totalHeight);
-        float x = BarPolicy.StaggerRowLeft(targetLeft, width, screenWidth, screenHeight)
-            - (_staggerStyle.padding.left + _staggerStyle.contentOffset.x);
-        if (x < 0f) x = 0f;
+        _staggerStyle.fontSize = _staggerLayout.Font;
+        float y = bar.y + (rows.StaggerY - rows.BarY) + (_partStacked ? _partHeight : 0f);
+        float lineHeight = _partStacked ? _staggerLayout.LineHeight : Mathf.Max(_partHeight, _staggerLayout.LineHeight);
+        float axis = bar.center.x;
+        float pad = _staggerStyle.padding.left + _staggerStyle.contentOffset.x;
         BarPolicy.StaggerInk(out float staggerRed, out float staggerGreen, out float staggerBlue);
         Color body = new Color(staggerRed, staggerGreen, staggerBlue, 1f);
+        int lines = _staggerLayout.Lines;
         for (int i = 0; i < lines; i++)
         {
+            float width = _staggerWidths[i];
+            if (width <= 0f) continue;
+            float x = _partStacked ? BarPolicy.CenterRowX(axis, width, screenWidth, screenHeight)
+                : BarPolicy.CenterRowX(axis, _statusWidth, screenWidth, screenHeight) + _statusWidth - width;
+            x -= pad;
+            if (x < 0f) x = 0f;
             StaggerContent.text = StaggerLines[i];
-            DrawLabelText(StaggerContent, new Rect(x, y + i * rowHeight, width + scale, rowHeight),
+            DrawLabelText(StaggerContent, new Rect(x, y + i * lineHeight, width + scale, lineHeight),
                 _staggerStyle, body, shadowColor, opacity, scale);
         }
     }
@@ -817,14 +1011,27 @@ internal static class EnemyBar
     {
         health = 0f;
         maxHealth = 0f;
+        float localHealth = 0f;
+        float localMax = 0f;
+        bool localUsable = false;
         try
         {
             Dam_EnemyDamageBase damage = enemy.Damage;
-            if (damage == null) return;
-            health = damage.Health;
-            maxHealth = damage.HealthMax;
+            if (damage != null)
+            {
+                health = damage.Health;
+                maxHealth = damage.HealthMax;
+                localHealth = health;
+                localMax = maxHealth;
+                localUsable = localMax > 0f;
+            }
         }
         catch { }
+        // Task 3: prefer HawCore's Host snapshot; fall back to the local reading (DamageSyncCompat
+        // when the DamageSync plugin is loaded, else LocalFallback). The local read above is unchanged.
+        HealthReading reading = HawCoreHealthLink.Read(SafeId(enemy), localHealth, localMax, localUsable, Plugin.DamageSyncLoaded);
+        health = reading.Health;
+        maxHealth = reading.MaxHealth;
     }
 
     private static int SafeId(EnemyAgent enemy)
@@ -837,7 +1044,8 @@ internal static class EnemyBar
         try { return enemy.EnemyDataID; } catch { return 0u; }
     }
 
-    // Hard stop: no target, no cached anchor, fade already finished, so nothing can be drawn.
+    // Hard stop: no target, no cached anchor, fade already finished, so nothing can be drawn. The frozen kill frame and
+    // the drawn-rect record go with it: turning the HUD off (or an exception) must not leave a death frame on screen.
     private static void Drop()
     {
         _target = null;
@@ -845,6 +1053,223 @@ internal static class EnemyBar
         _hasAnchor = false;
         _shownFor = 0f;
         _lostFor = BarPolicy.DroppedLostSeconds;
+        ClearDrawnFrame();
+        ClearDeath();
+    }
+
+
+    // Which object produced the last ON-SCREEN column. Cleared whenever that column is no longer provably on screen (a
+    // Hidden placement, the end of the loss fade, a despawn, a reuse), so a later death can never freeze an old position.
+    private static void ClearDrawnFrame()
+    {
+        _lastBarWidth = 0f;
+        _lastBarHeight = 0f;
+        _freezes.ClearDrawn();
+    }
+
+    // A frame where the target was held but nothing could be placed (no camera, no contour and no head point, a
+    // projection behind the camera, an exception) is NOT a drawn frame: the cached rect and the drawn identity go with
+    // it, so a death arriving right after such a frame can never restore an older position.
+    private static bool UnusableFrame()
+    {
+        ClearDrawnFrame();
+        return false;
+    }
+
+    // The cached label text belongs to one object and one frame; a reused or dropped target must never inherit it.
+    private static void ClearLabelCache()
+    {
+        _labelName = string.Empty;
+        _labelPart = string.Empty;
+        _labelNumbers = string.Empty;
+        _labelDistance = string.Empty;
+        _labelHealth = int.MinValue;
+        _labelMaxHealth = int.MinValue;
+        _labelSourceName = null;
+        _labelSourcePart = null;
+        _distanceDecimetres = int.MinValue;
+    }
+    // ---- 1.2.38: the frozen kill frame -----------------------------------------------------------------------------
+    // Called by whoever already owns the game's death hooks (EnemyAgent.OnDead, Dam_EnemyDamageBase.InstantDead). It is
+    // read-only, and it allocates nothing unless the dead enemy IS the focused column: every other kill returns on the
+    // pointer compare. Same rules as the rest of the bar - no gameplay call, no health write, no scene scan.
+    internal static void OnDeath(EnemyAgent agent)
+    {
+        if (agent == null) return;
+        try
+        {
+            long pointer = SafePointer(agent);
+            int id = SafeId(agent);
+            if (!IsFocusedObject(pointer, id)) return;
+            // A duplicate callback for the same object must never extend or restart the freeze.
+            if (_freezes.IsFrozenOwner(pointer, id)) return;
+            FreezeDeath(pointer, id);
+        }
+        catch { }
+    }
+
+    // The game recycles EnemyAgent instances, so a pooled clone can come back as the SAME native object. The two
+    // notifications below are optional hardening with DIFFERENT jobs: a despawn only drops the focus cache, a reuse is a
+    // new generation and is the only thing that may throw an already-frozen frame away.
+    internal static void OnSetup(EnemyAgent agent) => ReusedObject(agent);
+
+    internal static void OnDespawn(EnemyAgent agent) => FocusLost(agent);
+
+    // A despawn drops the FOCUS cache for that object and nothing else. The frozen kill frame is pure data (strings plus
+    // the rect the player last saw) and still has to play out its 0.30 s + 0.15 s, so a despawn arriving on the same
+    // frame as the death must not wipe it. What this does guarantee is that a later OnDeath for the SAME pointer can no
+    // longer match anything, so a stale column cannot be resurrected.
+    private static void FocusLost(EnemyAgent agent)
+    {
+        if (agent == null) return;
+        try
+        {
+            long pointer = SafePointer(agent);
+            int id = SafeId(agent);
+            // The measured contour dies with the object, whatever it used to be: a despawn of a NON-current enemy used to
+            // return early and leave its stale box cached for the next frame that reuses the pointer.
+            EnemyFocus.InvalidateSilhouette(agent);
+            ForgetFocus(pointer, id);
+        }
+        catch { }
+    }
+
+    // Drops the FOCUS cache of the object the column was held on. The frozen kill frame is pure data (the strings plus
+    // the rect the player last saw) and still has to play its 0.30 s + 0.15 s, so a despawn arriving on the death frame
+    // of that SAME object must not wipe its name, distance, readout or rect - only its focus entry. Every other object is
+    // released in full: no fade of an old column may run for a recycled enemy, and no cached text may be reused.
+    private static void ForgetFocus(long pointer, int id)
+    {
+        if (pointer == 0 || _lastTargetPointer == 0 || pointer != _lastTargetPointer) return;
+        bool frozenOwner = _freezes.KeepsFrozenFrameOnFocusLoss(pointer, id);
+        // A later OnDeath for the SAME pointer can no longer match anything, so a stale column cannot be resurrected and
+        // a duplicate callback cannot restart the hold.
+        _lastTargetPointer = 0L;
+        _lastFocusAt = float.NegativeInfinity;
+        _targetId = int.MinValue;
+        _target = null;
+        _haveTarget = false;
+        _lastAliveHealth = 0f;
+        _shownFor = 0f;
+        _lostFor = BarPolicy.DroppedLostSeconds;
+        _hasAnchor = false;
+        _anchorX = 0f;
+        _anchorY = 0f;
+        if (frozenOwner) return;
+        ClearDrawnFrame();
+        ClearLabelCache();
+    }
+
+    // The same native object is alive again (a pooled clone): that is a NEW generation, so the PREVIOUS occupant's frozen
+    // frame, its measured contour and its drawn rect are dropped here - and only here. A Setup for any OTHER object is
+    // none of our business: it may not drop the focused column, and it certainly may not throw away a frozen frame that
+    // still owes the player its 0.30 s + 0.15 s (a different enemy spawning must never cut another enemy's kill frame).
+    private static void ReusedObject(EnemyAgent agent)
+    {
+        if (agent == null) return;
+        try
+        {
+            long pointer = SafePointer(agent);
+            int id = SafeId(agent);
+            EnemyFocus.InvalidateSilhouette(agent);
+            if (!_freezes.ReleasesOnSetup(pointer, id, _lastTargetPointer, _targetId)) return;
+            bool frozenOwner = _freezes.IsFrozenOwner(pointer, id);
+            ForgetFocus(pointer, id);
+            ClearDrawnFrame();
+            if (frozenOwner) ClearDeath();
+        }
+        catch { }
+    }
+
+    // True only for the object the column was (or, within OnDeathGraceSeconds, just was) focused on: native pointer AND
+    // instance id - never the enemy's species/DataID, which every member of a type shares.
+    private static bool IsFocusedObject(long pointer, int id)
+    {
+        if (pointer == 0 && id == int.MinValue) return false;
+        // Both halves are authoritative whenever both are known, so a pointer that matches while the instance id does not
+        // is a DIFFERENT object (a recycled slot) and must be rejected - never "either half matched".
+        if (!BarPolicy.SameIdentity(pointer, id, _lastTargetPointer, _targetId)) return false;
+        if (_haveTarget && _target != null) return true;
+        // Focus was dropped in this same frame (or the enemy died between two ticks): still attributable to the object
+        // the player was looking at, but only inside a short window. An old kill can never resurrect a column.
+        return Time.unscaledTime - _lastFocusAt <= OnDeathGraceSeconds;
+    }
+
+    private static void FreezeDeath(long pointer, int id)
+    {
+        // Only a column that is really ON SCREEN and belongs to THIS object may be frozen. A target that was just switched
+        // in has no rect of its own yet, and the previous target's rect is not evidence - freezing it would put the wrong
+        // name on the wrong screen position. No drawn frame of this object means no frozen frame at all, and the book
+        // refuses BEFORE any state is written.
+        if (!(_lastBarWidth > 0f && _lastBarHeight > 0f)) return;
+        if (!_freezes.TryBeginFreeze(pointer, id)) return;
+        _deathAt = Time.unscaledTime;
+        _deathDistance = _distance;
+        bool showName = Plugin.EnemyBarShowName == null || Plugin.EnemyBarShowName.Value;
+        bool showNumbers = Plugin.EnemyBarShowNumbers == null || Plugin.EnemyBarShowNumbers.Value;
+        string language = Plugin.Language != null ? Plugin.Language.Value : "zh";
+        string name = _labelName.Length > 0 ? _labelName : BarPolicy.TrimName(_name);
+        // The name keeps its row and gains the suffix. With the name switch off the suffix stands alone, so a kill is
+        // still confirmed instead of re-enabling a label the player turned off.
+        _labelName = showName ? BarPolicy.DeathName(name, language) : BarPolicy.DeathSuffix(language);
+        // A dead enemy has no weakspot left to annotate and no durability left to claim, so those rows are dropped.
+        _labelPart = string.Empty;
+        _labelStagger = string.Empty;
+        _stagger = BarPolicy.StaggerValues.None;
+        _staggerTargetId = int.MinValue;
+        _labelNumbers = showNumbers ? BarPolicy.Readout(0f, _maxHealth) : string.Empty;
+        int decimetres = showName ? BarPolicy.DistanceDecimetres(_deathDistance) : -1;
+        _distanceDecimetres = decimetres;
+        _labelDistance = decimetres < 0 ? string.Empty : BarPolicy.DistanceText(decimetres);
+        // Exactly the frame the player last saw: the rect the column was drawn in, not a recomputed guess.
+        _deathBarX = _lastBarX;
+        _deathBarY = _lastBarY;
+        _deathBarWidth = _lastBarWidth;
+        _deathBarHeight = _lastBarHeight;
+        _labelHealth = BarPolicy.DisplayValue(0f);
+        _labelMaxHealth = BarPolicy.DisplayValue(_maxHealth);
+        _labelNamed = showName;
+        _labelPartVisible = false;
+        _labelNumbered = showNumbers;
+        _labelSourceName = _name;
+        _labelSourcePart = string.Empty;
+    }
+
+    // The freeze is over: the next frame rebuilds every label from the live target, so no frozen text can survive. The
+    // drawn-frame record goes with it, so the same rect cannot be frozen a second time by a repeated notification.
+    private static void ClearDeath()
+    {
+        _freezes.ClearFreeze();
+        ClearDrawnFrame();
+        _deathAt = float.NegativeInfinity;
+        _deathDistance = 0f;
+        _deathBarX = 0f;
+        _deathBarY = 0f;
+        _staggerLayout = default;
+        _staggerTokenCount = 0;
+        _deathBarWidth = 0f;
+        _deathBarHeight = 0f;
+        ClearLabelCache();
+        _labelNamed = false;
+        _labelPartVisible = false;
+        _labelNumbered = false;
+    }
+
+    // Fallback for the same real death, seen on the frame the focused enemy's health reaches 0 while focus is still held
+    // (the hook above normally fires first). Occlusion, walking away, leaving range and pooling never reach this: they
+    // do not produce health 0 for a damage component that was alive one frame earlier.
+    private static void ObserveDeath(EnemyAgent enemy)
+    {
+        long pointer = SafePointer(enemy);
+        int id = SafeId(enemy);
+        if (_freezes.IsFrozenOwner(pointer, id)) return;
+        FreezeDeath(pointer, id);
+    }
+
+    private static long SafePointer(EnemyAgent enemy)
+    {
+        try { return enemy != null && enemy.Pointer != IntPtr.Zero ? enemy.Pointer.ToInt64() : 0L; }
+        catch { return 0L; }
     }
 
     private static void LogFocus(bool focused)

@@ -108,6 +108,7 @@ internal static class HitSound
     // cue player off can never un-mute the vanilla layer and vice versa.
     internal static bool ShouldRunPost(uint eventId)
     {
+        if (!Plugin.MasterEnabled) return true;
         ResolveMutedIds();
         uint[] muted = State.MutedIds;
         if (muted.Length == 0) return true;

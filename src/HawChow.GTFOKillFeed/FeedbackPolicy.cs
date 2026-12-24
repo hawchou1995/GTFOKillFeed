@@ -608,6 +608,34 @@ internal static class FeedbackPolicy
     internal static bool NeedsContinuousCollision(float speed)
         => KillPolicy.IsFinite(speed) && speed * CorpseFixedTimeStep > MaxDiscreteTravelPerStep;
     internal static float LaunchUpSpeed(float strength) => 1.6f + Unit(strength);
+    // One deterministic roll per death. A retry or a replacement lease gets the same lift and spin.
+    internal static float FlightRoll(int sequence)
+        => (unchecked((uint)sequence * 2654435769u) >> 16) / 65535f;
+    internal static float FlightLift(float speed, float strength, float roll)
+        => LaunchUpSpeed(strength) + Math.Min(speed, 16f) * (0.08f + 0.08f * Unit(roll));
+    // Bound the contribution of a native (or already multiplied) velocity. Every connected limb keeps
+    // the same forward floor even when the game hands us a resting body or a backwards recoil.
+    internal static float FlightForward(float speed, float nativeForward, float roll)
+    {
+        float carry = KillPolicy.IsFinite(nativeForward) ? Math.Max(0f, nativeForward) : 0f;
+        float bonus = Math.Min(speed * 0.10f, carry * (2f + 3f * Unit(roll)));
+        return Math.Min(MaxLaunchSpeed, speed + bonus);
+    }
+    // RagdollMultiplier schedules a velocity write 40 ms after activation. Wait once on a live lease
+    // when that patch owner is present, without carrying a callback or pushing past the cleanup deadline.
+    internal static bool WaitForMultiplier(bool patched, float age, float burstAt, int applications, ref float readyAt)
+    {
+        if (!patched) return false;
+        if (readyAt < 0f)
+        {
+            float deadline = applications == 0 ? CorpseEndAt(burstAt)
+                : RagdollLookupDeadline(burstAt) + RagdollLookupFinalProbeSlack;
+            readyAt = Math.Min(age + 0.06f, deadline - 0.12f);
+        }
+        return age < readyAt;
+    }
+    internal static bool MaySampleFlight(bool sameLease, bool currentGeneration, bool active, bool recycled)
+        => sameLease && currentGeneration && active && !recycled;
     internal static float LaunchAirTime(float strength)
     {
         float up = LaunchUpSpeed(strength);
@@ -1164,15 +1192,22 @@ public sealed class EnemyNameRule
 
 internal static class EnemyNamePolicy
 {
-    internal static string Resolve(uint id, string rawName, IReadOnlyList<EnemyNameRule> rules, IReadOnlyDictionary<uint, string> defaults = null)
+    internal static Dictionary<(uint, string), string> Index(IReadOnlyList<EnemyNameRule> rules)
+    {
+        var index = new Dictionary<(uint, string), string>(rules.Count);
+        foreach (var rule in rules)
+        {
+            if (!Valid(rule)) throw new FormatException("Rules need RawName and a single-line DisplayName up to 96 characters.");
+            index.TryAdd((rule.DataBlockId, rule.RawName), rule.DisplayName); // first match wins
+        }
+        return index;
+    }
+
+    internal static string Resolve(uint id, string rawName, Dictionary<(uint, string), string> rules, IReadOnlyDictionary<uint, string> defaults = null)
     {
         rawName = string.IsNullOrWhiteSpace(rawName) ? "Unknown" : rawName;
-        rules ??= Array.Empty<EnemyNameRule>();
-        foreach (var rule in rules)
-            if (Valid(rule) && rule.DataBlockId == id && rule.DataBlockId != 0
-                && string.Equals(rule.RawName, rawName, StringComparison.Ordinal)) return rule.DisplayName;
-        foreach (var rule in rules)
-            if (Valid(rule) && rule.DataBlockId == 0 && string.Equals(rule.RawName, rawName, StringComparison.Ordinal)) return rule.DisplayName;
+        if (rules != null && rules.Count != 0 && (rules.TryGetValue((id, rawName), out string display)
+            || (id != 0 && rules.TryGetValue((0, rawName), out display)))) return display;
         return defaults != null && defaults.TryGetValue(id, out string name) && !string.IsNullOrWhiteSpace(name) ? name : rawName;
     }
     internal static bool Valid(EnemyNameRule rule)

@@ -13,9 +13,16 @@ namespace HawChow.GTFOKillFeed;
 internal sealed class DamageRoot
 {
     internal IntPtr EnemyPointer;
+    internal IntPtr AgentPointer;
+    internal bool Invalidated;
     internal float HealthBefore;
     internal bool LocalSource, LimbObserved, Weakspot, Credited, HitRecorded, HasValue, Processed;
     internal bool ClientHitSeen, SourceKnown;
+    // 1.2.38: a death callback that fired while THIS settlement was still on the stack. A bare bool is not evidence,
+    // so the completion re-proves the same root, the same life and a real death (see CompletePendingDeath).
+    internal PendingDeath Death;
+    // Set by the one path that actually credited this root - the client counter refuses to settle a root twice.
+    internal bool ClientCredited;
     internal ulong PlayerLookup;
     internal HitKind Kind;
     // 1.2.19: the entry this root came from. Written once when the root is created and only ever PROMOTED
@@ -25,6 +32,7 @@ internal sealed class DamageRoot
     internal float Damage;
     internal Vector3 Position, Direction;
     internal uint GearCategoryId;
+    internal GearCredit Equipment;
     // 1.2.24: the stagger receipt for this settlement. The two accumulator values are read from the live game before
     // the original damage method runs and after it returned; `StaggerSeen`/`StaggerDecidedType` are what the nested
     // EnemyAgent.OnTakeDamage call delivered while THIS settlement was on the stack. Nothing here is derived from
@@ -45,6 +53,18 @@ internal sealed class DamageScope
     // Token of the local impact scope published for this damage call (0 = none). Popped by the finalizer,
     // so the hit-indicator event the game may show inside the original method can be tied to this impact.
     internal int ImpactId;
+}
+
+// 1.2.38: the evidence a death callback leaves on the settlement that is still running. It is snapshotted at the
+// death and re-proved at completion, so a recycled agent, a different damage component, a changed global id, a stale
+// frame or an already-credited root can never settle from it.
+internal struct PendingDeath
+{
+    internal bool Armed;
+    internal long AgentPointer;
+    internal long DamagePointer;
+    internal ushort NetworkId;
+    internal int Frame;
 }
 
 // The origin label an entry that is NOT one of the four damage roots carries (ReceiveFireDamage / ReceivePushDamage).
@@ -80,6 +100,13 @@ internal static class KillTracker
     // Its own receipts must not spend the 12-line feedback allowance that explains damage routing.
     private static readonly RepeatedLogBudget LedgerLogBudget = new();
     private static int _clientCandidateLogs, _clientCreditLogs;
+    // 1.2.38: the client-count receipts get their own allowance too. A counter diagnosis must never eat the 12 lines
+    // that explain damage routing, and it must not spend the ledger budget either.
+    private static readonly RepeatedLogBudget CountLogBudget = new();
+    // Failures get their own allowance: an exception storm must never consume the receipt that explains a decision,
+    // and a decision must never consume the allowance that would have reported a broken hook.
+    private static readonly RepeatedLogBudget ErrorLogBudget = new();
+    private static bool _countSummaryLogged;
 
     // 1.2.24: the damage root of the settlement this thread is inside right now (null outside one). The stagger receipt
     // hook uses it to prove that OnTakeDamage was called from THIS settlement, on THIS thread, for THIS enemy.
@@ -89,21 +116,37 @@ internal static class KillTracker
     {
         if (KillLogBudget.Suppressed > 0)
             Plugin.Instance?.Log.LogInfo($"[KILLFEED] diagnostics=summary;seen={KillLogBudget.Seen};printed={KillLogBudget.Printed};suppressed={KillLogBudget.Suppressed};policy=first-3-and-every-100-per-kind");
-        KillLogBudget.Reset();
+        KillLogBudget.Reset(); CountLogBudget.Reset(); ErrorLogBudget.Reset(); _countSummaryLogged = false;
         Counters.Reset(); KillCounterHud.Reset();
         _clientCandidateLogs = _clientCreditLogs = 0;
         Ledger.Reset(); _identityByAgent.Clear(); LedgerLogBudget.Reset(); Cards.Clear(); Bursts.Clear(); _active = null; _originScope = null;
+        CardAttribution.Reset();
         // 1.2.19: the feedback allowance is per LEVEL too (12 lines, then one exhaustion receipt), not per process.
         _diagnosticBudget = FeedbackLines;
         _diagnosticBudgetNoted = false;
         DamageNumbers.Clear(); ShotgunDamageNumberCapture.Reset(); StaggerHitCapture.Reset(); CorpseFeedback.Reset(reason); TeammateMarks.Reset(reason);
         DamageFx.Reset(reason); HitSound.Reset(reason); HitMarkerHud.Reset(reason); KillIconHud.Reset(reason); KillIconOccluders.Reset();
     }
-    internal static void Spawned(Dam_EnemyDamageBase enemy)
+    internal static void Spawned(EnemyAgent agent)
     {
-        if (enemy == null) return;
-        Ledger.Forget(enemy.Pointer.ToInt64());
-        Bursts.Remove(enemy.Pointer.ToInt64());
+        if (agent == null) return;
+        Counters.ForgetClientLife(agent.Pointer.ToInt64());
+        // The setup prefix can run before the damage component exists, so nothing below may depend on it: the bar
+        // frame and the client-life bookkeeping are keyed by the AGENT, and the ledger/burst caches are cleared only
+        // when a damage component is actually there.
+        Dam_EnemyDamageBase damage = null;
+        try { damage = agent.Damage; } catch { }
+        if (damage != null)
+        {
+            Ledger.Forget(damage.Pointer.ToInt64());
+            Bursts.Remove(damage.Pointer.ToInt64());
+        }
+        // A pooled clone can come back on the same agent pointer, so the identity recorded for the previous life is
+        // dropped here as well - the new life must never inherit the old one's credit.
+        _identityByAgent.Remove(agent.Pointer.ToInt64());
+        VoidPendingFor(agent);
+        // 1.2.38 bar wiring: the frozen kill frame belongs to the agent, not to a maybe-missing damage component.
+        NotifyBar(() => EnemyBar.OnSetup(agent), "setup");
     }
     // 1.2.35 (Survival: counter froze at 6/2/0): the credit ledger is keyed by the DAMAGE component
     // pointer, and a pooled enemy hands the same pointer out again. Setup alone is not enough to clear it -
@@ -120,6 +163,11 @@ internal static class KillTracker
             try { if (agent.Damage != null) damage = agent.Damage.Pointer.ToInt64(); } catch { }
             long agentKey = agent.Pointer.ToInt64();
             Counters.ForgetClientLife(agentKey);
+            // A pending completion for this object dies with it: the root is still on the stack and its finalizer must
+            // not settle a life that has already left.
+            VoidPendingFor(agent);
+            // A confirmed death may keep its frozen display after the live agent has left.
+            NotifyBar(() => EnemyBar.OnDespawn(agent), "despawn");
             _identityByAgent.TryGetValue(agentKey, out long remembered);
             _identityByAgent.Remove(agentKey);
             long identity = KillLedger.IdentityForRelease(damage, remembered);
@@ -149,6 +197,7 @@ internal static class KillTracker
     // game is changed: the payload is never read for this and nothing is written back.
     internal static DamageOriginScope BeginOriginScope(Dam_EnemyDamageBase enemy, DamageOrigin origin)
     {
+        if (!Plugin.MasterEnabled) return null;
         try
         {
             var scope = new DamageOriginScope
@@ -185,12 +234,33 @@ internal static class KillTracker
     // The root is shared by everything that entry calls, so its origin may only be promoted there - never replaced -
     // and a fresh root created by the anonymous entry inherits the enclosing call's proof (bullet ancestry, fire,
     // push) instead of guessing.
+    internal static DamageScope BeginMine(Dam_EnemyDamageBase enemy, pExplosionDamageData data)
+    {
+        if (!Plugin.MasterEnabled) return null;
+        var mine = CardAttribution.Active;
+        if (enemy == null || mine.Origin != GearOrigin.Mine || mine.Player == null) return null;
+        if (mine.Category != 0 && data.gearCategoryId != 0 && data.gearCategoryId != mine.Category) return null;
+        var scope = Begin(enemy, mine.Player, -1, enemy.transform.position, Vector3.zero, DamageOrigin.Other);
+        scope.Root.GearCategoryId = data.gearCategoryId;
+        return scope;
+    }
+
     private static DamageScope Begin(Dam_EnemyDamageBase enemy, Agent sourceAgent, int limbId, Vector3 position, Vector3 direction, DamageOrigin entry)
     {
+        var tool = CardAttribution.Active;
+        if (sourceAgent == null && tool.Origin == GearOrigin.Sentry && entry == DamageOrigin.Bullet)
+            sourceAgent = tool.Player;
+        if (sourceAgent == null && entry == DamageOrigin.Other && enemy != null
+            && (tool.Origin == GearOrigin.Mine || tool.Origin == GearOrigin.Sentry)
+            && _active?.Root?.EnemyPointer == enemy.Pointer && _active.Root.LocalSource)
+            sourceAgent = tool.Player;
         var source = ResolveSource(sourceAgent);
         IntPtr pointer = enemy != null ? enemy.Pointer : IntPtr.Zero;
         DamageRoot root = _active?.Root;
-        bool reused = root != null && !root.HitRecorded && root.EnemyPointer == pointer
+        // A nested settlement with a different explicit owner disproves the enclosing tool attribution.
+        if (root != null && root.EnemyPointer == pointer && root.LocalSource && !source.Local && sourceAgent != null
+            && (tool.Origin == GearOrigin.Mine || tool.Origin == GearOrigin.Sentry)) root.Invalidated = true;
+        bool reused = root != null && !root.Invalidated && !root.HitRecorded && root.EnemyPointer == pointer
             && root.PlayerLookup == source.Lookup && root.LocalSource == source.Local;
         if (reused)
         {
@@ -212,6 +282,7 @@ internal static class KillTracker
                 Position = position,
                 Direction = direction,
             };
+            try { root.AgentPointer = enemy?.Owner?.Pointer ?? IntPtr.Zero; } catch { }
         }
         if (enemy != null && limbId >= 0 && enemy.DamageLimbs != null && limbId < enemy.DamageLimbs.Length)
         {
@@ -240,6 +311,7 @@ internal static class KillTracker
     }
     internal static DamageScope BeginLimb(Dam_EnemyDamageLimb limb, float damage, Agent source, Vector3 position, Vector3 direction, float precision, bool behind, bool melee, float backstabber = 1f, float sleeper = 1f, uint gearCategoryId = 0)
     {
+        if (!Plugin.MasterEnabled) return null;
         var enemy = limb != null ? limb.m_base : null;
         // 1.2.19: the limb path names its own origin before anything is read. MeleeDamage is a melee blow, BulletDamage
         // is a projectile - this is the entry proof the pellet merge asks for, not a category or a timing guess.
@@ -266,6 +338,7 @@ internal static class KillTracker
     }
     internal static DamageScope BeginBullet(Dam_EnemyDamageBase enemy, pBulletDamageData data)
     {
+        if (!Plugin.MasterEnabled) return null;
         Agent source = null;
         try { data.source.TryGet(out source); } catch { }
         var scope = Begin(enemy, source, data.limbID, enemy != null ? enemy.transform.position + Vector3.up : Vector3.zero, Vector3.zero, DamageOrigin.Bullet);
@@ -276,6 +349,7 @@ internal static class KillTracker
     }
     internal static DamageScope BeginProcessedDamage(Dam_EnemyDamageBase enemy, Agent source, float damage, Vector3 position, Vector3 direction, int limbId, uint gearCategoryId = 0)
     {
+        if (!Plugin.MasterEnabled) return null;
         // 1.2.19: this entry is ANONYMOUS - it is the settlement step of whatever called it (a bullet, a melee blow, a
         // fire tick, a push, an explosion...). It therefore passes Other and lets the shared root / the enclosing call
         // decide, so it can never invent a Bullet and never overwrite one that the real entry already proved.
@@ -292,11 +366,21 @@ internal static class KillTracker
     }
     private static void RecordHit(Dam_EnemyDamageBase enemy, DamageRoot root)
     {
-        if (root.HitRecorded || !root.LocalSource || root.HealthBefore <= 0) return;
+        if (!Plugin.MasterEnabled || root.HitRecorded || !root.LocalSource || root.HealthBefore <= 0) return;
         root.HitRecorded = true;
         float value = root.HasValue ? root.Damage : Math.Max(0f, root.HealthBefore - enemy.Health);
         if (!KillPolicy.IsFinite(value) || value < 0) return;
         if (root.Processed && enemy.Health >= root.HealthBefore) value = 0;
+        if (value > 0f)
+        {
+            try
+            {
+                bool predicted = !SNetwork.SNet.IsMaster && !root.Processed && root.LimbObserved && root.HasValue;
+                Counters.ScoreHit(root.AgentPointer.ToInt64(), root.EnemyPointer.ToInt64(), root.HealthBefore,
+                    enemy.Health, value, Environment.TickCount64, predicted);
+            }
+            catch (Exception error) { ErrorLog("[SCORE] hit unavailable;error=" + error.GetType().Name); }
+        }
         if (value > 0) Bursts.Add(root.EnemyPointer.ToInt64(), Time.unscaledTime, value);
         // The crosshair marker is a hit confirmation, not a damage readout: it fires even when the blow dealt
         // no readable damage (immunity / already-dead settlement), where the vanilla indicator would also show.
@@ -341,9 +425,9 @@ internal static class KillTracker
     }
     internal static void Complete(Dam_EnemyDamageBase enemy, DamageScope scope)
     {
-        if (enemy == null || scope?.Root == null) return;
+        if (!Plugin.MasterEnabled || enemy == null || scope?.Root == null) return;
         DamageRoot root = scope.Root;
-        if (root.EnemyPointer != enemy.Pointer || !root.LocalSource) return;
+        if (root.Invalidated || root.EnemyPointer != enemy.Pointer || !root.LocalSource) return;
         RecordHit(enemy, root);
         KillDecision decision = KillPolicy.ClassifyLethalHit(root.LocalSource, root.HealthBefore, enemy.Health, root.LimbObserved, root.Weakspot);
         if (!decision.Credited || root.Credited) return;
@@ -369,7 +453,7 @@ internal static class KillTracker
             Plugin.KillHeavyHealthThreshold != null ? Plugin.KillHeavyHealthThreshold.Value : KillPolicy.DefaultHeavyHealthThreshold);
         KillPresentation presentation = KillPresentationPolicy.Build(decision.Kind, enemy.HealthMax, tiers,
             IsFlyer(agent), HasArmorLimb(enemy));
-        Counters.Add(presentation.Tier, agent != null ? agent.Pointer.ToInt64() : 0);
+        KillEvidence upgrade = Counters.Add(presentation.Tier, agent != null ? agent.Pointer.ToInt64() : 0);
         HitSound.OnLocalKill(presentation.Tier, presentation.Flight);
         // Head-top kill icon: the world anchor is snapshotted ONCE, right here, while this enemy is still the
         // object that just died, and the icon freezes on it (1.2.16). The corpse may sink, be hidden or be
@@ -388,16 +472,17 @@ internal static class KillTracker
             ? now + KillIconPolicy.Lifetime(Plugin.KillIconLifetime != null ? Plugin.KillIconLifetime.Value : KillIconPolicy.DefaultLifetimeSeconds)
             : 0f;
         if (agent == null) return;
-        // The card is the fallback for a kill that never got a head icon; it needs no name lookup in that case.
-        if (agent == null) return;
+        if (root.Equipment.Origin == GearOrigin.Unknown) root.Equipment = CardAttribution.Capture(root);
         float distance = float.NaN;
         try { var local = PlayerManager.GetLocalPlayerAgent(); if (local != null) distance = Vector3.Distance(local.transform.position, agent.transform.position); } catch { }
         string rawName = ResolveEnemyName(agent);
         string displayName = EnemyNames.Resolve(agent.EnemyDataID, rawName);
         var card = new KillCard(decision.Kind, presentation.Tier, rawName, distance, enemy.HealthMax, now,
             Plugin.MaxDistance?.Value ?? KillDefaults.MaxDistance, agent.EnemyDataID, presentation.Flight,
-            iconToken, iconExpiresAt);
-        Cards.Enqueue(card, now, Plugin.CardLifetime.Value, Plugin.FadeSeconds.Value, ClampCards(Plugin.MaxCards.Value));
+            iconToken, iconExpiresAt, root.Equipment, false, upgrade);
+        if (Plugin.KillCardEnabled == null || Plugin.KillCardEnabled.Value)
+            QueueCard(card, now);
+        else if (upgrade != null) Cards.RemoveEstimate(upgrade);
         if (KillLogBudget.TryLog(decision.Kind == KillKind.Weakspot ? "classification=WEAKSPOT" : "classification=NORMAL"))
             Plugin.Instance.Log.LogInfo($"[KILLFEED] classification={(decision.Kind == KillKind.Weakspot ? "WEAKSPOT" : "NORMAL")};tier={presentation.Tier};flight={presentation.Flight};healthMax={enemy.HealthMax:0.##};enemyId={agent.EnemyDataID};rawName={rawName};displayName={displayName};distance={card.DistanceText};limbObserved={root.LimbObserved}.");
     }
@@ -407,7 +492,7 @@ internal static class KillTracker
     internal static void CompleteFromAgent(EnemyAgent agent)
     {
         var enemy = agent?.Damage;
-        if (enemy == null) return;
+        if (!Plugin.MasterEnabled || enemy == null) return;
         if (_active?.Root == null)
         {
             if (ConfirmClientDeath(agent, enemy, null)) return;
@@ -416,18 +501,45 @@ internal static class KillTracker
                 Plugin.Instance?.Log.LogInfo("[KILLFEED] kill=unsettled;reason=no-active-damage-settlement;note=death-hook-outside-our-settlement");
             return;
         }
-        if (_active.Root.EnemyPointer == enemy.Pointer) Complete(enemy, _active);
+        if (_active.Root.EnemyPointer == enemy.Pointer)
+        {
+            DamageRoot root = _active.Root;
+            Complete(enemy, _active);
+            // 1.2.38: this death landed INSIDE our own still-running settlement (20 HP, three 8s: the third hit has
+            // not been published at this point). Confirming here would judge the candidate from the earlier hits only
+            // and CLOSE the life, which permanently kills the completion the finalizer is about to make after this
+            // very hit. The armed flag is the proof that the finalizer will settle it, so the immediate confirmation
+            // is skipped; a known competing source still cannot slip through, because the finalizer's confirmation
+            // runs the same competing check against this same root.
+            if (root.Death.Armed) return;
+            ConfirmClientDeath(agent, enemy, root);
+            return;
+        }
         ConfirmClientDeath(agent, enemy, _active.Root);
     }
-    internal static void EnemyDied(EnemyAgent agent)
+    internal static void EnemyDied(EnemyAgent agent, bool ranOriginal)
     {
-        if (agent == null) return;
+        if (!Plugin.MasterEnabled || agent == null) return;
+        // A POSTFIX still runs when a prefix skipped the original method. Nothing below may act on a call whose body
+        // never executed - not the pending flag, not the bar frame, not the counting path, not the corpse schedule.
+        if (!ranOriginal)
+        {
+            CountLog("[KILLCOUNTER] on-dead skipped;reason=original-skipped");
+            return;
+        }
+        if (!DeathObserved(agent))
+        {
+            CountLog("[KILLCOUNTER] on-dead skipped;reason=death-not-proven");
+            return;
+        }
+        MarkDeathPending(agent);
+        NotifyBar(() => EnemyBar.OnDeath(agent), "on-dead");
         try { CompleteFromAgent(agent); }
         finally { ScheduleCorpseForDeath(agent, "EnemyAgent.OnDead"); }
     }
     internal static void ScheduleCorpseForDeath(EnemyAgent agent, string source)
     {
-        if (agent == null) return;
+        if (!Plugin.MasterEnabled || agent == null) return;
         IntPtr damagePointer = IntPtr.Zero;
         try { if (agent.Damage != null) damagePointer = agent.Damage.Pointer; } catch { }
         DamageRoot root = _active?.Root;
@@ -436,16 +548,70 @@ internal static class KillTracker
         float strength = burstDamage > 0f ? FeedbackPolicy.Strength(burstDamage) : FeedbackPolicy.DefaultDeathStrength;
         CorpseFeedback.Schedule(agent, direction, strength, source);
     }
-    internal static void CompleteFromActive(Dam_EnemyDamageBase enemy)
+    internal static void CompleteFromActive(Dam_EnemyDamageBase enemy, bool ranOriginal)
     {
-        if (enemy == null) return;
+        if (!Plugin.MasterEnabled || enemy == null) return;
+        // A POSTFIX still runs when a prefix skipped the original method. Nothing below may act for a call whose body
+        // never executed, and that includes the corpse schedule in the finally block.
+        if (!ranOriginal)
+        {
+            CountLog("[KILLCOUNTER] instant-dead skipped;reason=original-skipped");
+            return;
+        }
         EnemyAgent agent = null;
+        bool died = false;
         try
         {
             agent = enemy.Owner;
-            if (_active?.Root?.EnemyPointer == enemy.Pointer) Complete(enemy, _active);
+            // "InstantDead happened" is not "this enemy died here": the proof is the state the method left behind, a
+            // finite health at or below zero. Without it nothing runs - no pending flag, no bar frame, no confirmation,
+            // and (via `died`) no corpse schedule either.
+            float health = float.NaN;
+            try { health = enemy.Health; } catch { }
+            died = DeathProven(health);
+            if (!died)
+            {
+                CountLog("[KILLCOUNTER] instant-dead skipped;reason=no-death-proof");
+                return;
+            }
+            MarkDeathPending(agent);
+            NotifyBar(() => EnemyBar.OnDeath(agent), "instant-dead");
+            if (_active?.Root?.EnemyPointer == enemy.Pointer)
+            {
+                DamageRoot root = _active.Root;
+                Complete(enemy, _active);
+                // A local, armed settlement belongs to the finalizer. A KNOWN non-local one does not: it must be
+                // revoked right here, or a later source-less OnDead could credit a kill that provably belongs to
+                // somebody else.
+                if (root.Death.Armed && root.LocalSource) return;
+                ConfirmClientDeath(agent, enemy, root);
+                return;
+            }
+            ConfirmClientDeath(agent, enemy, null);   // async death: the same fallback OnDead already uses
         }
-        finally { ScheduleCorpseForDeath(agent, "Dam_EnemyDamageBase.InstantDead"); }
+        finally { if (died) ScheduleCorpseForDeath(agent, "Dam_EnemyDamageBase.InstantDead"); }
+    }
+    // 1.2.38: the death proof behind CompleteFromActive. `CrossedLethalHealth` needs both sides of the crossing, and
+    // this path only ever sees the settled value, so it asserts the one fact that matters: health was readable and it
+    // is at or below zero. NaN/Infinity (unreadable) never counts as a death.
+    private static bool DeathProven(float health) => KillPolicy.IsFinite(health) && health <= 0f;
+    // 1.2.38: is this enemy actually dead, proven from state rather than from "the hook ran"? A postfix still runs
+    // when a prefix skipped the original, so the hook is never the proof: either the agent is already flagged dead or
+    // its damage component settled a finite health at or below zero. Unreadable state proves nothing.
+    private static bool DeathObserved(EnemyAgent agent)
+    {
+        try
+        {
+            if (agent == null) return false;
+            if (!agent.Alive) return true;
+            var damage = agent.Damage;
+            return damage != null && DeathProven(damage.Health);
+        }
+        catch (Exception error) { ErrorLog("[KILLCOUNTER] death-proof unreadable;error=" + error.GetType().Name); return false; }
+    }
+    private static ushort SafeNetworkId(EnemyAgent agent)
+    {
+        try { return agent != null ? agent.GlobalID : (ushort)0; } catch { return 0; }
     }
     internal static Exception End(Dam_EnemyDamageBase enemy, DamageScope scope, Exception error)
     {
@@ -460,7 +626,7 @@ internal static class KillTracker
             try
             {
                 DamageRoot root = scope?.Root;
-                if (enemy != null && root != null && root.EnemyPointer == enemy.Pointer
+                if (error == null && enemy != null && root != null && !root.Invalidated && root.EnemyPointer == enemy.Pointer
                     && KillPolicy.CrossedLethalHealth(root.HealthBefore, enemy.Health))
                 {
                     ScheduleCorpseForDeath(enemy.Owner, "lethal-damage");
@@ -477,9 +643,11 @@ internal static class KillTracker
         }
         return error;
     }
-    internal static VisibleKillCard[] Snapshot(float now) => Cards.Snapshot(now, Plugin.CardLifetime.Value, Plugin.FadeSeconds.Value, ClampCards(Plugin.MaxCards.Value));
+    internal static VisibleKillCard[] Snapshot(float now, VisibleKillCard[] buffer = null)
+        => Cards.Snapshot(now, Plugin.CardLifetime.Value, Plugin.FadeSeconds.Value, ClampCards(Plugin.MaxCards.Value), buffer);
     internal static void AddPreview(bool weakspot)
     {
+        if (!Plugin.MasterEnabled) return;
         float now = Time.unscaledTime;
         // The card channel and the head-icon channel are independent now: F9 queues a preview card only
         // when Card/Enabled is on, and a preview icon only when KillIcon/HeadEnabled is on.
@@ -491,7 +659,10 @@ internal static class KillTracker
             // card follows the Display switch only and never claims a head icon.
             Cards.Enqueue(new KillCard(weakspot ? KillKind.Weakspot : KillKind.Normal, KillPresentationPolicy.PreviewTier(weakspot),
                 weakspot ? "大壮" : "小白", weakspot ? 13f : 27f, weakspot ? 120f : 80f, now,
-                KillDefaults.MaxDistance, 0u, KillFlight.None, -1), now, Plugin.CardLifetime.Value, Plugin.FadeSeconds.Value, ClampCards(Plugin.MaxCards.Value));
+                KillDefaults.MaxDistance, 0u, KillFlight.None, -1, 0f,
+                CardAttribution.Preview(weakspot ? GearOrigin.Special : GearOrigin.Primary,
+                    KillPolicy.IsChinese(Plugin.Language.Value) ? (weakspot ? "机关枪" : "突击步枪") : (weakspot ? "Machine Gun" : "Assault Rifle"))),
+                now, Plugin.CardLifetime.Value, Plugin.FadeSeconds.Value, ClampCards(Plugin.MaxCards.Value));
         }
         // F9 always previews the nine head-icon combinations (tier x flight) when the head channel is on; the
         // preview set replaces itself so a double key press cannot stack 18 preview icons.
@@ -531,6 +702,9 @@ internal static class KillTracker
     internal static void ObserveState(eGameStateName state)
     {
         if (state == eGameStateName.InLevel) { Counters.EnterLevel(); CorpseFeedback.EnterLevel(); TeammateMarks.EnterLevel(); KillIconOccluders.EnterLevel(); return; }
+        // 1.2.38: one bounded receipt per level, before the reset wipes the tallies. A level that counted nothing
+        // still says why (the refusal groups), so a quiet log can never be mistaken for a quiet counter.
+        LogCounterSummary("state:" + state);
         Reset("state:" + state);
     }
     internal static void LogPatchReceipts(Harmony harmony, ManualLogSource log)
@@ -600,6 +774,7 @@ internal static class KillTracker
     }
     internal static DamageScope Guard(Func<DamageScope> capture)
     {
+        if (!Plugin.MasterEnabled) return null;
         var previous = _active;
         try { return capture(); }
         catch (Exception error) { _active = previous; Note("capture unavailable: " + error.Message); return null; }
@@ -612,42 +787,172 @@ internal static class KillTracker
     {
         Dam_EnemyDamageBase enemy = null;
         try { enemy = limb?.m_base; } catch { }
-        Exception result = End(enemy, scope, error);
-        if (ranOriginal && error == null) ObserveClientHit(enemy, scope?.Root);
+        if (!ranOriginal && scope?.Root != null) scope.Root.Death = default;
+        Exception result = End(ranOriginal ? enemy : null, scope, error);
+        if (ranOriginal && error == null)
+        {
+            ObserveClientHit(enemy, scope?.Root);
+            // 1.2.38: a death that landed INSIDE this call left its flag on the root. The finalizer is the only place
+            // that can prove the settlement really ran (ranOriginal) and threw nothing, and it runs AFTER the health
+            // settled - so this is where a killing blow becomes countable.
+            CompletePendingDeath(enemy, scope?.Root);
+        }
         return result;
     }
+    // Everything the estimate needs before it may build a candidate: our own hit, a readable positive baseline, a
+    // readable positive damage value, an observed limb, and one observation per root. `Processed` is part of the gate:
+    // it says the damage number came from the game's own settlement step, and a settled root is not ours to estimate
+    // from.
+    private static bool ClientHitEligible(DamageRoot root)
+        => root != null && !root.Invalidated && root.LocalSource && root.PlayerLookup != 0 && root.HasValue && root.LimbObserved
+           && !root.Processed && !root.Credited && !root.ClientHitSeen && root.HealthBefore > 0 && root.Damage > 0;
     private static void ObserveClientHit(Dam_EnemyDamageBase enemy, DamageRoot root)
     {
-        if (root == null || !root.LocalSource || root.PlayerLookup == 0 || !root.HasValue || !root.LimbObserved
-            || root.Processed || root.Credited || root.ClientHitSeen || root.HealthBefore <= 0 || root.Damage <= 0) return;
-        root.ClientHitSeen = true;
+        if (!Plugin.MasterEnabled || !ClientHitEligible(root)) return;
         try
         {
             if (SNetwork.SNet.IsMaster || enemy == null || enemy.Pointer != root.EnemyPointer) return;
             var agent = enemy.Owner;
-            if (agent == null || !agent.Alive) return;
-            var volley = root.Origin == DamageOrigin.Bullet ? ShotgunDamageNumberCapture.CurrentLocalVolley(root.PlayerLookup) : null;
-            bool candidate = Counters.ObserveClientHit(agent.Pointer.ToInt64(), enemy.Pointer.ToInt64(), agent.GlobalID,
-                Environment.TickCount64, root.HealthBefore, root.Damage, volley);
-            if (candidate && System.Threading.Interlocked.Increment(ref _clientCandidateLogs) <= 3)
-                Plugin.Instance?.Log.LogInfo($"[KILLCOUNTER] client=candidate;enemyId={agent.EnemyDataID};healthBefore={root.HealthBefore:0.##};hit={root.Damage:0.##};volley={volley != null}");
+            // The killing blow is covered by CompletePendingDeath: when this runs the enemy is already dead, and a
+            // dead enemy is not a candidate for a death that has not happened yet.
+            if (agent == null || !agent.Alive || SafeNetworkId(agent) == 0) return;
+            PublishClientHit(enemy, agent, root, "hit");
+            // The one-shot flag is spent only after the observation was actually published: a guard that bailed out
+            // above must leave the root open, otherwise this damage call can never be observed again.
+            root.ClientHitSeen = true;
         }
-        catch (Exception error) { if (System.Threading.Interlocked.Increment(ref _clientCandidateLogs) <= 3) Plugin.Instance?.Log.LogInfo("[KILLCOUNTER] client=capture-unavailable;error=" + error.GetType().Name); }
+        catch (Exception error) { ErrorLog("[KILLCOUNTER] client=capture-unavailable;error=" + error.GetType().Name); }
     }
-    private static bool ConfirmClientDeath(EnemyAgent agent, Dam_EnemyDamageBase enemy, DamageRoot active)
+    private static void PublishClientHit(Dam_EnemyDamageBase enemy, EnemyAgent agent, DamageRoot root, string source)
+    {
+        var volley = root.Origin == DamageOrigin.Bullet ? ShotgunDamageNumberCapture.CurrentLocalVolley(root.PlayerLookup) : null;
+        long owner = agent.Pointer.ToInt64(), damage = enemy.Pointer.ToInt64(), now = Environment.TickCount64;
+        ushort id = agent.GlobalID;
+        if (root.Equipment.Origin == GearOrigin.Unknown && Counters.NeedsSource(owner, damage, id, now, root.HealthBefore, root.Damage))
+            root.Equipment = CardAttribution.Capture(root);
+        bool candidate = Counters.ObserveClientHit(owner, damage, id, now, root.HealthBefore, root.Damage, volley,
+            root.Equipment, root.Weakspot);
+        if (candidate && System.Threading.Interlocked.Increment(ref _clientCandidateLogs) <= 3)
+            Plugin.Instance?.Log.LogInfo($"[KILLCOUNTER] client=candidate;source={source};enemyId={agent.EnemyDataID};healthBefore={root.HealthBefore:0.##};hit={root.Damage:0.##};volley={volley != null}");
+    }
+    // 1.2.38: a death callback fired while this settlement was still on the stack. Nothing is settled on the strength
+    // of the flag alone - by the time the finalizer runs, every fact that made the flag meaningful is proved again:
+    //   * the same root (damage component pointer) of the same enemy, still the one this call is settling;
+    //   * the same LIFE: the agent object is the one that died, and its global id did not change (a recycled clone
+    //     would differ in at least one of them);
+    //   * a real death, proven from state - not from the fact that a hook ran;
+    //   * the original method really ran and threw nothing (checked by EndLimb before calling this);
+    //   * nothing already credited this root: neither the exact path (root.Credited) nor a previous completion;
+    //   * our own hit with a readable positive baseline and a readable positive damage value, plus the observed limb
+    //     the normal path also requires.
+    // A stale frame, a despawn, or a pooled reuse fails one of these and the death is left to the asynchronous path.
+    private static void CompletePendingDeath(Dam_EnemyDamageBase enemy, DamageRoot root)
+    {
+        if (!Plugin.MasterEnabled) return;
+        if (root == null || !root.Death.Armed) return;
+        PendingDeath pending = root.Death;
+        root.Death.Armed = false;   // one completion attempt per root, whatever the outcome
+        try
+        {
+            if (enemy == null || root.EnemyPointer != enemy.Pointer) return;
+            if (pending.DamagePointer == 0 || pending.DamagePointer != enemy.Pointer.ToInt64()) return;
+            if (root.Credited || root.ClientCredited) return;
+            // This path may never become a second, weaker entrance to the counter: a processed root, an unreadable
+            // global id, an unobserved limb or a foreign source can add nothing from here.
+            if (root.Processed) { CountLog("[KILLCOUNTER] pending-death skipped;reason=processed-root"); return; }
+            if (pending.NetworkId == 0) { CountLog("[KILLCOUNTER] pending-death skipped;reason=no-network-id"); return; }
+            if (!root.LimbObserved) { CountLog("[KILLCOUNTER] pending-death skipped;reason=no-limb"); return; }
+            var agent = enemy.Owner;
+            if (agent == null || agent.Pointer.ToInt64() != pending.AgentPointer) return;
+            if (SafeNetworkId(agent) != pending.NetworkId) return;
+            if (!DeathObserved(agent)) { CountLog("[KILLCOUNTER] pending-death skipped;reason=death-not-proven"); return; }
+            if (Time.frameCount - pending.Frame > 1) { CountLog("[KILLCOUNTER] pending-death skipped;reason=stale-frame"); return; }
+            if (SNetwork.SNet.IsMaster) return;
+            if (GameStateManager.CurrentStateName != eGameStateName.InLevel) return;
+            if (!root.ClientHitSeen)
+            {
+                // Only a fully eligible root may add a hit here - exactly the gate the normal path uses.
+                if (!ClientHitEligible(root)) { CountLog("[KILLCOUNTER] pending-death skipped;reason=ineligible-root"); return; }
+                PublishClientHit(enemy, agent, root, "pending-death");
+                root.ClientHitSeen = true;
+            }
+            // Confirming a life that holds no candidate would CLOSE it and swallow what the asynchronous OnDead path
+            // could still use, so the counter is asked before any confirmation.
+            if (!Counters.HasClientCandidate(agent.Pointer.ToInt64())) return;
+            if (ConfirmClientDeath(agent, enemy, root, "pending-death")) root.ClientCredited = true;
+        }
+        catch (Exception error) { ErrorLog("[KILLCOUNTER] pending-death skipped;error=" + error.GetType().Name); }
+    }
+    // A setup or a despawn of the object that owns an armed settlement voids that settlement. A pooled clone handed
+    // back on the same pointer must never let the previous life's death settle against the new one.
+    private static void VoidPendingFor(EnemyAgent agent)
     {
         try
         {
-            if (SNetwork.SNet.IsMaster || GameStateManager.CurrentStateName != eGameStateName.InLevel || enemy == null) return false;
+            if (agent == null) return;
+            var owner = agent.Pointer;
+            IntPtr damage = IntPtr.Zero;
+            try { damage = agent.Damage?.Pointer ?? IntPtr.Zero; } catch { }
+            for (DamageScope scope = _active; scope != null; scope = scope.Previous)
+            {
+                DamageRoot root = scope.Root;
+                if (root == null || root.Invalidated) continue;
+                if (root.AgentPointer != owner && root.Death.AgentPointer != owner.ToInt64()
+                    && (damage == IntPtr.Zero || root.EnemyPointer != damage)) continue;
+                root.Invalidated = true;
+                root.Death = default;
+            }
+        }
+        catch (Exception error) { ErrorLog("[KILLCOUNTER] pending-void skipped;error=" + error.GetType().Name); }
+    }
+    // Called from both real death hooks before anything else. It only arms the settlement of THIS enemy that is on the
+    // stack right now, and only when that settlement could credit at all; everything else is left to the asynchronous
+    // path. The evidence it snapshots is re-proved at completion - a bare flag would not survive a recycled agent.
+    private static void MarkDeathPending(EnemyAgent agent)
+    {
+        try
+        {
+            DamageRoot root = _active?.Root;
+            if (root == null || root.Invalidated || agent == null) return;
+            var damage = agent.Damage;
+            if (damage == null || damage.Pointer != root.EnemyPointer) return;
+            if (root.Death.Armed) return;
+            // Arming is pointless for a root that can never complete, and a zero global id is not an identity: it can
+            // never prove "same life" later, so it must not be recorded as if it did.
+            if (root.Processed) return;
+            if (!root.LocalSource || root.PlayerLookup == 0 || !root.HasValue || root.HealthBefore <= 0 || root.Damage <= 0) return;
+            if (!root.LimbObserved) return;
+            if (root.Credited || root.ClientCredited) return;
+            ushort networkId = SafeNetworkId(agent);
+            if (networkId == 0) { CountLog("[KILLCOUNTER] pending-flag skipped;reason=no-network-id"); return; }
+            root.Death = new PendingDeath
+            {
+                Armed = true,
+                AgentPointer = agent.Pointer.ToInt64(),
+                DamagePointer = damage.Pointer.ToInt64(),
+                NetworkId = networkId,
+                Frame = Time.frameCount,
+            };
+        }
+        catch (Exception error) { ErrorLog("[KILLCOUNTER] pending-flag skipped;error=" + error.GetType().Name); }
+    }
+    private static bool ConfirmClientDeath(EnemyAgent agent, Dam_EnemyDamageBase enemy, DamageRoot active, string source = "EnemyAgent.OnDead")
+    {
+        try
+        {
+            if (!Plugin.MasterEnabled) return false;
+            if (SNetwork.SNet.IsMaster || GameStateManager.CurrentStateName != eGameStateName.InLevel || enemy == null || SafeNetworkId(agent) == 0) return false;
             KillTier tier = KillPolicy.ClassifyTier(enemy.HealthMax, CounterTierBoundaries());
             bool competing = active != null && active.EnemyPointer == enemy.Pointer && active.SourceKnown && !active.LocalSource;
             if (!Counters.ConfirmClientDeath(agent.Pointer.ToInt64(), enemy.Pointer.ToInt64(), agent.GlobalID,
-                Environment.TickCount64, tier, competing)) return false;
+                Environment.TickCount64, tier, competing, out KillEvidence ticket)) return false;
+            try { QueueEstimate(agent, enemy, tier, ticket); }
+            catch (Exception cardError) { ErrorLog("[CARD] estimate unavailable;error=" + cardError.GetType().Name); }
             if (System.Threading.Interlocked.Increment(ref _clientCreditLogs) <= 3)
-                Plugin.Instance?.Log.LogInfo($"[KILLCOUNTER] client=credited;estimated=true;source=EnemyAgent.OnDead;tier={tier};enemyId={agent.EnemyDataID}");
+                Plugin.Instance?.Log.LogInfo($"[KILLCOUNTER] client=credited;estimated=true;source={source};tier={tier};enemyId={agent.EnemyDataID}");
             return true;
         }
-        catch (Exception error) { if (System.Threading.Interlocked.Increment(ref _clientCreditLogs) <= 3) Plugin.Instance?.Log.LogInfo("[KILLCOUNTER] client=confirmation-unavailable;error=" + error.GetType().Name); return false; }
+        catch (Exception error) { ErrorLog("[KILLCOUNTER] client=confirmation-unavailable;error=" + error.GetType().Name); return false; }
     }
     private static void Note(string message)
     {
@@ -656,6 +961,62 @@ internal static class KillTracker
         if (_diagnosticBudgetNoted) return;
         _diagnosticBudgetNoted = true;
         Plugin.Instance?.Log.LogInfo($"[FEEDBACK] suppressed;reason=budget;limit={FeedbackLines};note=one-line-per-level-then-silent");
+    }
+    // 1.2.38: the counter's own receipts. They use their own allowance (first three per key, then every hundredth), so
+    // diagnosing the counter can never eat the 12 feedback lines that explain damage routing, and the level summary
+    // below is emitted exactly once per level regardless.
+    private static void CountLog(string message)
+    {
+        try { if (CountLogBudget.TryLog(message)) Plugin.Instance?.Log.LogInfo(message); } catch { }
+    }
+    private static void ErrorLog(string message)
+    {
+        try { if (ErrorLogBudget.TryLog(message)) Plugin.Instance?.Log.LogInfo(message); } catch { }
+    }
+    // The bar hooks are read-only and must never be able to change what this class does. One isolation point for all
+    // three of them, so a bar-side exception can only cost its own frame.
+    private static void NotifyBar(Action action, string stage)
+    {
+        try { action(); }
+        catch (Exception error) { ErrorLog("[ENEMYBAR] " + stage + " skipped;error=" + error.GetType().Name); }
+    }
+    private static void QueueEstimate(EnemyAgent agent, Dam_EnemyDamageBase enemy, KillTier tier, KillEvidence ticket)
+    {
+        if (ticket == null || (Plugin.KillCardEnabled != null && !Plugin.KillCardEnabled.Value)) return;
+        float distance = float.NaN;
+        try
+        {
+            var local = PlayerManager.GetLocalPlayerAgent();
+            if (local != null) distance = Vector3.Distance(local.transform.position, agent.transform.position);
+        }
+        catch { }
+        var kind = ticket.Weak ? KillKind.Weakspot : KillKind.Normal;
+        float now = Time.unscaledTime;
+        var flight = KillPresentationPolicy.Build(kind, enemy.HealthMax, CounterTierBoundaries(),
+            IsFlyer(agent), HasArmorLimb(enemy)).Flight;
+        var card = new KillCard(kind, tier, ResolveEnemyName(agent), distance, enemy.HealthMax, now,
+            Plugin.MaxDistance?.Value ?? KillDefaults.MaxDistance, agent.EnemyDataID, flight,
+            source: ticket.Source, estimated: true, ticket: ticket);
+        QueueCard(card, now);
+    }
+
+    private static void QueueCard(KillCard card, float now)
+    {
+        bool queued = Cards.Enqueue(card, now, Plugin.CardLifetime.Value, Plugin.FadeSeconds.Value, ClampCards(Plugin.MaxCards.Value));
+        string channel = card.Estimated ? "estimated" : card.Ticket != null ? "upgraded" : "exact";
+        if (KillLogBudget.TryLog("card-" + channel))
+            Plugin.Instance?.Log.LogInfo($"[CARD] path={channel};queued={queued};gear={card.Source.Origin};name={card.Source.Name};score={Counters.Score(Environment.TickCount64).Total}");
+    }
+
+    private static void LogCounterSummary(string reason)
+    {
+        if (_countSummaryLogged) return;
+        _countSummaryLogged = true;
+        if (!Counters.HasActivity) return;
+        Counters.SnapshotTotals(out int minor, out int elite, out int boss,
+            out int estMinor, out int estElite, out int estBoss,
+            out int observed, out int candidates, out int credited, out string refusals);
+        CountLog($"[KILLCOUNTER] level-summary;reason={reason};counts={minor}/{elite}/{boss};estimated={estMinor}/{estElite}/{estBoss};observed={observed};candidates={candidates};credited={credited};refusals={refusals};score={Counters.Score(Environment.TickCount64).Total}");
     }
 }
 
@@ -708,17 +1069,17 @@ internal static class EnemyPushDamagePatch
 [HarmonyPatch(typeof(Dam_EnemyDamageBase), "InstantDead")]
 internal static class EnemyDamageDeathPatch
 {
-    [HarmonyPostfix] private static void Postfix(Dam_EnemyDamageBase __instance) => KillTracker.GuardAction(() => KillTracker.CompleteFromActive(__instance));
+    [HarmonyPostfix] private static void Postfix(Dam_EnemyDamageBase __instance, bool __runOriginal) => KillTracker.GuardAction(() => KillTracker.CompleteFromActive(__instance, __runOriginal));
 }
 [HarmonyPatch(typeof(EnemyAgent), "OnDead")]
 internal static class EnemyAgentDeathPatch
 {
-    [HarmonyPostfix] private static void Postfix(EnemyAgent __instance) => KillTracker.GuardAction(() => KillTracker.EnemyDied(__instance));
+    [HarmonyPostfix] private static void Postfix(EnemyAgent __instance, bool __runOriginal) => KillTracker.GuardAction(() => KillTracker.EnemyDied(__instance, __runOriginal));
 }
 [HarmonyPatch(typeof(EnemyAgent), "Setup")]
 internal static class EnemySpawnPatch
 {
-    [HarmonyPrefix] private static void Prefix(EnemyAgent __instance) => KillTracker.GuardAction(() => { if (__instance != null) KillTracker.Counters.ForgetClientLife(__instance.Pointer.ToInt64()); CorpseFeedback.Restore(__instance, "enemy-setup"); KillIconOccluders.Register(__instance); KillTracker.Spawned(__instance.Damage); });
+    [HarmonyPrefix] private static void Prefix(EnemyAgent __instance) => KillTracker.GuardAction(() => { if (__instance == null) return; CorpseFeedback.Restore(__instance, "enemy-setup"); KillIconOccluders.Register(__instance); KillTracker.Spawned(__instance); });
 }
 [HarmonyPatch(typeof(GameStateManager), "DoChangeState")]
 internal static class KillFeedStatePatch

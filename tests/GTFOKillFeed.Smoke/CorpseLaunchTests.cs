@@ -12,6 +12,38 @@ internal static class CorpseLaunchTests
 
     internal static void Run(Action<bool, string> check)
     {
+        float roll = FeedbackPolicy.FlightRoll(1);
+        check(roll > 0f && roll <= 1f && roll == FeedbackPolicy.FlightRoll(1) && roll != FeedbackPolicy.FlightRoll(2),
+            "one repeatable flight variation per scheduled death");
+        foreach (float speed in new[] { 0.1f, 4f, 12f, 24f, 42f })
+        foreach (float native in new[] { -4f, 0f, 0.1f, 80f, float.PositiveInfinity, float.NaN })
+        {
+            float forward = FeedbackPolicy.FlightForward(speed, native, roll);
+            check(forward >= speed && forward <= speed * 1.101f && forward <= FeedbackPolicy.MaxLaunchSpeed
+                && (native > 0f && float.IsFinite(native) || forward == speed), "forward floor, no recursive multiplication");
+        }
+        check(FeedbackPolicy.FlightForward(20f, 0.2f, 0f) == 20.4f && FeedbackPolicy.FlightForward(20f, 0.2f, 1f) == 21f,
+            "positive native carry uses a bounded 2-5 multiplier");
+        check(FeedbackPolicy.FlightLift(18f, 1f, 1f) > FeedbackPolicy.FlightLift(18f, 1f, 0f)
+            && FeedbackPolicy.FlightLift(42f, 1f, 1f) < 5.2f, "bounded extra lift for the whole ragdoll");
+        float ready = -1f;
+        check(!FeedbackPolicy.WaitForMultiplier(false, 0.02f, 0.1f, 0, ref ready) && ready < 0f,
+            "no delay without the reference mod");
+        check(FeedbackPolicy.WaitForMultiplier(true, 0.20f, 0.1f, 0, ref ready)
+            && FeedbackPolicy.WaitForMultiplier(true, 0.24f, 0.1f, 0, ref ready)
+            && !FeedbackPolicy.WaitForMultiplier(true, 0.27f, 0.1f, 0, ref ready), "wait once from live activation");
+        ready = -1f;
+        check(!FeedbackPolicy.WaitForMultiplier(true, 0.81f, 0.1f, 0, ref ready), "no cleanup extension for a late lease");
+        ready = -1f;
+        check(FeedbackPolicy.ShouldReapplyLaunch(1, false, 0.41f, 0.1f)
+            && !FeedbackPolicy.WaitForMultiplier(true, 0.41f, 0.1f, 1, ref ready), "a late replacement cannot wait past its own deadline");
+        ready = -1f;
+        check(FeedbackPolicy.WaitForMultiplier(true, 0.24f, 0.1f, 1, ref ready)
+            && !FeedbackPolicy.WaitForMultiplier(true, 0.31f, 0.1f, 1, ref ready), "early replacement can still wait");
+        for (int mask = 0; mask < 16; mask++)
+            check(FeedbackPolicy.MaySampleFlight((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0)
+                == (mask == 7), "sample only the original live, unrecycled generation");
+
         // ---- the configured values are the budget, at every tier the report asked for -----------------
         bool budgetHonoured = true;
         foreach (float budget in Budgets)

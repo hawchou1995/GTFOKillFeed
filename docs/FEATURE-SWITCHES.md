@@ -219,7 +219,9 @@ Bind 之后应用。两条迁移只写自己的新键，不改写对方的旧键
 | `HitMarker/ColorNormal` | HitMarkerPolicy.DefaultNormalColor | `Plugin.cs` |
 | `HitMarker/ColorWeakspot` | HitMarkerPolicy.DefaultWeakspotColor | `Plugin.cs` |
 | `HitMarker/Enabled` | HitMarkerPolicy.DefaultEnabled | `Plugin.cs` |
+| `HitMarker/HitAnimation` | "A" | `Plugin.cs` |
 | `HitMarker/HitEnabled` | true | `Plugin.cs` |
+| `HitMarker/KillAnimation` | "B" | `Plugin.cs` |
 | `HitMarker/KillEnabled` | true | `Plugin.cs` |
 | `HitMarker/Size` | HitMarkerPolicy.DefaultSize | `Plugin.cs` |
 | `HitSound/Enabled` | true（1.2.16 旧键，升级后仍作父开关） | `SoundConfigBinding.cs` |
@@ -263,6 +265,7 @@ Bind 之后应用。两条迁移只写自己的新键，不改写对方的旧键
 | `TeammateMark/MaxPixels` | TeammateMarkPolicy.DefaultMaxPixels | `Plugin.cs` |
 | `TeammateMark/MinPixels` | TeammateMarkPolicy.DefaultMinPixels | `Plugin.cs` |
 | `TeammateMark/RefDistanceMetres` | TeammateMarkPolicy.DefaultRefDistance | `Plugin.cs` |
+| `模组管理/启用模组` | 沿用旧版 General/Enabled 的值 | `Plugin.cs` |
 <!-- END:generated-keys -->
 
 ## 10. 复现

@@ -242,17 +242,23 @@ internal static class TeammateMarks
         GUI.Label(box, GlyphContent, _glyphStyle);
     }
 
-    // Update-side only. Two independent slots: the bundled PNG that always ships, and an optional
-    // user absolute path. No file-system call happens on this thread: the pipeline probes and reads
-    // on a worker, and the paint pass only looks up what was applied.
+    private static string _iconSetting, _customSetting, _bundledPath, _customPath;
+
+    // Invalidate the override before the bundled slot can drain a completed read for the old path.
     private static void TickTextures(float now)
     {
-        TeammateMarkIcon icon = TeammateMarkPolicy.ParseIcon(Plugin.TeammateMarkIcon != null ? Plugin.TeammateMarkIcon.Value : null);
-        string bundled = System.IO.Path.Combine(IconTextureCache.IconRoot(), TeammateMarkPolicy.IconFileName(icon));
-        Textures.Tick("mark-bundled", bundled, now);
-        string custom = Plugin.TeammateMarkCustomIcon != null ? Plugin.TeammateMarkCustomIcon.Value : null;
-        string probe = TeammateMarkPolicy.CustomProbePath(custom, IconTextureCache.IconRoot());
-        if (probe != null) Textures.Tick("mark-custom", probe, now);
+        string icon = Plugin.TeammateMarkIcon?.Value;
+        string custom = Plugin.TeammateMarkCustomIcon?.Value;
+        if (_bundledPath == null || icon != _iconSetting || custom != _customSetting)
+        {
+            string root = IconTextureCache.IconRoot();
+            _bundledPath = System.IO.Path.Combine(root, TeammateMarkPolicy.IconFileName(TeammateMarkPolicy.ParseIcon(icon)));
+            _customPath = TeammateMarkPolicy.CustomProbePath(custom, root);
+            _iconSetting = icon;
+            _customSetting = custom;
+        }
+        Textures.Tick("mark-custom", _customPath, now);
+        Textures.Tick("mark-bundled", _bundledPath, now);
     }
 
     private static Texture2D CurrentTexture()

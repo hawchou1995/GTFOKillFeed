@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Reflection;
 using BepInEx.Logging;
 using HarmonyLib;
@@ -6,11 +7,16 @@ using UnityEngine;
 
 namespace HawChow.GTFOKillFeed;
 
-// The BFV hit lines (normal X / weakspot X / armour brackets) and the separate BFV kill line, both drawn at
-// the world position the game itself reports for the event. The vanilla crosshair layer is replaced at its
-// world-position entry points (CrosshairGuiLayer.ShowHitIndicator / ShowDeathIndicator) and only for the
-// events we can actually draw; anything else - friendly fire, no-damage hits, a missing icon, a projection
-// outside the screen, the feature switched off, a missing patch - keeps the stock indicator untouched.
+// The BFV hit/kill lines, drawn at the world position the game itself reports for the event. The vanilla
+// crosshair layer is replaced at its world-position entry points (CrosshairGuiLayer.ShowHitIndicator /
+// ShowDeathIndicator) and only for the events we can actually draw; anything else - friendly fire, a
+// no-damage hit without a confirmed local armour impact, a projection outside the screen, the feature
+// switched off, a missing patch - keeps the stock indicator untouched.
+//
+// 1.2.38: the default painter is geometry, not a raster. HitMarkerMotion turns one marker into a small list
+// of strokes in 1080p centre-relative pixels; this class scales, tints and underlays them inside a single
+// Repaint pass. The four bundled PNGs are still honoured: a file whose bytes differ from the shipped raster
+// (identified by content hash, never by name) is treated as a custom icon and drawn as a sprite instead.
 public sealed class HitMarkerHud : MonoBehaviour
 {
     // Il2CppInterop wraps native objects through this constructor; ClassInjector + AddComponent fail
@@ -22,7 +28,10 @@ public sealed class HitMarkerHud : MonoBehaviour
     private struct Marker
     {
         internal Vector3 World;
+        // Kill is its own marker kind; Part keeps the body part that produced this event so a kill can carry
+        // the part its paired hit proved, and a hit that arrives after the kill can fill it in later.
         internal HitMarkerKind Kind;
+        internal HitMarkerKind Part;
         internal float At;
         // The identity of the damage event this line belongs to (a never-reused local impact scope id, 0 when
         // the event could not be tied to one). Only an equal identity may merge two events (review F3).
@@ -47,8 +56,24 @@ public sealed class HitMarkerHud : MonoBehaviour
     private int _count;
     private int _fired;
 
+    // One reused stroke buffer for the whole Repaint pass: no allocation per marker, per frame or per event.
+    private readonly MarkerStroke[] _strokes = new MarkerStroke[HitMarkerMotion.MaxStrokes];
+
+    // The worker hashes the exact bytes accepted by the decoder. A rejected reload keeps both old values.
+    private static readonly string[] ShippedHashes =
+    {
+        "C499654D44C46B2D0F660FA829147D0EA3E1A94764489F57996E55D773DB4722",
+        "615CDABA0C288CE8750AA494589A5821120A2491F9E579FA366118E69ADC1EA0",
+        "AFA715F3C16FAD726086A73422F624DF5EC708D40768AC4F8C0EFE4BF6F67486",
+        "853CF4929DC7161759D6BDBB850DAD5911DB7EF033905FEBB5AA8E3BEF190DF2"
+    };
+
+    // 0.55 screen pixels of dark underlay on each side of every stroke, so a bright line stays readable on a
+    // bright wall without turning the geometry into a bitmap.
+    private const float UnderlayPixels = 0.55f;
+
     internal static bool Enabled()
-        => Plugin.HitMarkerEnabled == null || Plugin.HitMarkerEnabled.Value;
+        => Plugin.MasterEnabled && (Plugin.HitMarkerEnabled == null || Plugin.HitMarkerEnabled.Value);
 
     internal static int Fired => Instance != null ? Instance._fired : 0;
     internal static int ActiveMarkers => Instance != null ? Instance._count : 0;
@@ -70,7 +95,7 @@ public sealed class HitMarkerHud : MonoBehaviour
     internal static int BeginImpact(Vector3 world, HitKind kind, bool local)
     {
         var hud = Instance;
-        if (hud == null || !local) return 0;
+        if (hud == null || !local || !Plugin.MasterEnabled) return 0;
         return hud._impacts.Push(world.x, world.y, world.z, kind, Time.frameCount);
     }
 
@@ -83,24 +108,26 @@ public sealed class HitMarkerHud : MonoBehaviour
     // ---- event entry points (called by the Harmony prefixes) -------------------------------------
     // Returns true only when this exact event was replaced, i.e. when the vanilla indicator may be skipped.
     internal static bool TryShow(Vector3 world, HitMarkerKind kind, int identity)
-        => Instance != null && Instance.Submit(world, kind, identity);
+        => Instance != null && Enabled() && Instance.Submit(world, kind, kind, identity);
 
     internal static bool TryShowKill(Vector3 world)
     {
         var hud = Instance;
-        if (hud == null) return false;
+        if (hud == null || !Enabled()) return false;
         // The death indicator of a lethal local blow arrives inside the SAME original damage call as the hit
-        // indicator, so it resolves the same impact scope id and is therefore provably one event with it.
-        int identity = hud._impacts.TryIdentify(Time.frameCount, world.x, world.y, world.z, out int id) ? id : 0;
-        return hud.Submit(world, HitMarkerKind.Kill, identity);
+        // indicator, so it claims the kill half of that one scope. Claiming it is independent of the part
+        // half: with the hit channel off, the scope still resolves here exactly once.
+        if (!hud._impacts.TryClaimKill(Time.frameCount, world.x, world.y, world.z, out int identity))
+            hud._impacts.TryIdentify(Time.frameCount, world.x, world.y, world.z, out identity);
+        return hud.Submit(world, HitMarkerKind.Kill, hud._impacts.PartFor(identity), identity);
     }
 
-    private bool Submit(Vector3 world, HitMarkerKind kind, int identity)
+    private bool Submit(Vector3 world, HitMarkerKind kind, HitMarkerKind part, int identity)
     {
         if (!HitMarkerPolicy.AcceptsSubmission(Plugin.MarkerChannel(kind), kind)) return false;
-        if (!TryProject(world, out _)) return false;
         if (!IconReady(kind)) return false;
-        HitMarkerAction action = Resolve(world, kind, identity, Time.unscaledTime);
+        if (!TryProject(world, out _)) return false;
+        HitMarkerAction action = Resolve(world, kind, part, identity, Time.unscaledTime);
         if (action == HitMarkerAction.Dropped) return false;
         _fired++;
         return true;
@@ -108,7 +135,11 @@ public sealed class HitMarkerHud : MonoBehaviour
 
     // Queue step: only a marker with the SAME event identity is a candidate for an upgrade/merge. Without an
     // identity (or with a different one) the event becomes its own line, whatever the distance (review F3).
-    private HitMarkerAction Resolve(Vector3 world, HitMarkerKind kind, int identity, float now)
+    // 1.2.38 timing rules:
+    //   * Upgraded (kill after its hit) restarts the line as the kill animation and keeps the proved part;
+    //   * Merged (a repeat, or a hit after its own kill) never restarts the animation - a repeated event must
+    //     not replay the marker - but a merged hit may still fill in a part the kill could not prove.
+    private HitMarkerAction Resolve(Vector3 world, HitMarkerKind kind, HitMarkerKind part, int identity, float now)
     {
         int match = -1;
         if (identity > 0)
@@ -127,12 +158,28 @@ public sealed class HitMarkerHud : MonoBehaviour
         {
             case HitMarkerAction.Added:
                 if (_count >= _markers.Length) EvictOldest();
-                _markers[_count++] = new Marker { World = world, Kind = kind, At = now, Identity = identity };
+                _markers[_count++] = new Marker { World = world, Kind = kind, Part = part, At = now, Identity = identity };
                 return action;
             case HitMarkerAction.Upgraded:
+                if (match < 0) return HitMarkerAction.Dropped;
+                _markers[match] = new Marker
+                {
+                    World = world,
+                    Kind = kind,
+                    // A kill keeps the part its hit proved; an unproved part stays None and paints the red inner only.
+                    Part = part == HitMarkerKind.None ? _markers[match].Part : part,
+                    At = now,
+                    Identity = identity,
+                };
+                return action;
             case HitMarkerAction.Merged:
                 if (match < 0) return HitMarkerAction.Dropped;
-                _markers[match] = new Marker { World = world, Kind = kind, At = now, Identity = identity };
+                if (part != HitMarkerKind.None && _markers[match].Part == HitMarkerKind.None)
+                {
+                    Marker filled = _markers[match];
+                    filled.Part = part;
+                    _markers[match] = filled;   // part filled in, animation untouched: a repeat never restarts
+                }
                 return action;
             default:
                 return HitMarkerAction.Dropped;
@@ -165,12 +212,9 @@ public sealed class HitMarkerHud : MonoBehaviour
         return HitMarkerPolicy.IsProjectable(screen.z, screen.x, y, Screen.width, Screen.height, 0f);
     }
 
-    // ---- icons -----------------------------------------------------------------------------------
-    private bool IconReady(HitMarkerKind kind)
-        => kind == HitMarkerKind.Weakspot ? _weak != null
-            : kind == HitMarkerKind.Armor ? _armor != null
-            : kind == HitMarkerKind.Kill ? _kill != null
-            : _normal != null;
+    // ---- icons (custom-raster override only) ------------------------------------------------------
+    private static int SlotFor(HitMarkerKind kind)
+        => kind == HitMarkerKind.Weakspot ? 1 : kind == HitMarkerKind.Armor ? 2 : kind == HitMarkerKind.Kill ? 3 : 0;
 
     private Texture2D IconFor(HitMarkerKind kind)
         => kind == HitMarkerKind.Weakspot ? _weak
@@ -178,19 +222,29 @@ public sealed class HitMarkerHud : MonoBehaviour
             : kind == HitMarkerKind.Kill ? _kill
             : _normal;
 
-    private void Update() => TickIcons(Time.unscaledTime);
+    private bool IconReady(HitMarkerKind kind)
+        => IconFor(kind) != null && (UseSprite(kind) || Texture2D.whiteTexture != null);
 
-    private void TickIcons(float now)
+    private bool UseSprite(HitMarkerKind kind)
+    {
+        string hash = _icons.Pipeline.LoadedHash(HitMarkerPolicy.IconKey(kind));
+        return hash != null && hash != ShippedHashes[SlotFor(kind)];
+    }
+
+    private void Update() => TickAssets(Time.unscaledTime);
+
+    private void TickAssets(float now)
     {
         try
         {
             if (_root == null)
             {
+                _icons.Pipeline.TrackContentHash = true;
                 _root = IconTextureCache.IconRoot();
-                _normalPath = System.IO.Path.Combine(_root, HitMarkerPolicy.IconFile(HitMarkerKind.Normal));
-                _weakPath = System.IO.Path.Combine(_root, HitMarkerPolicy.IconFile(HitMarkerKind.Weakspot));
-                _armorPath = System.IO.Path.Combine(_root, HitMarkerPolicy.IconFile(HitMarkerKind.Armor));
-                _killPath = System.IO.Path.Combine(_root, HitMarkerPolicy.IconFile(HitMarkerKind.Kill));
+                _normalPath = Path.Combine(_root, HitMarkerPolicy.IconFile(HitMarkerKind.Normal));
+                _weakPath = Path.Combine(_root, HitMarkerPolicy.IconFile(HitMarkerKind.Weakspot));
+                _armorPath = Path.Combine(_root, HitMarkerPolicy.IconFile(HitMarkerKind.Armor));
+                _killPath = Path.Combine(_root, HitMarkerPolicy.IconFile(HitMarkerKind.Kill));
             }
             _icons.Tick(HitMarkerPolicy.IconKey(HitMarkerKind.Normal), _normalPath, now);
             _icons.Tick(HitMarkerPolicy.IconKey(HitMarkerKind.Weakspot), _weakPath, now);
@@ -204,14 +258,15 @@ public sealed class HitMarkerHud : MonoBehaviour
                 if (now - _markers[i].At >= HitMarkerPolicy.Lifetime(_markers[i].Kind)) RemoveAt(i);
             if (_iconsLogged) return;
             _iconsLogged = true;
-            Plugin.Instance?.Log.LogInfo("[HITMARKER] icon slots registered normal=" + HotReloadPolicy.SafeFileName(_normalPath)
-                + ";weakspot=" + HotReloadPolicy.SafeFileName(_weakPath)
-                + ";armor=" + HotReloadPolicy.SafeFileName(_armorPath)
-                + ";kill=" + HotReloadPolicy.SafeFileName(_killPath) + ";anchor=world-impact");
+            Plugin.Instance?.Log.LogInfo("[HITMARKER] painter=geometry;custom-icons=auto"
+                + ";slots normal=" + HotReloadPolicy.SafeFileName(_normalPath)
+                + ",weakspot=" + HotReloadPolicy.SafeFileName(_weakPath)
+                + ",armor=" + HotReloadPolicy.SafeFileName(_armorPath)
+                + ",kill=" + HotReloadPolicy.SafeFileName(_killPath) + ";anchor=world-impact");
         }
         catch (Exception error)
         {
-            if (_warnings++ < 5) Plugin.Instance?.Log.LogWarning("[HITMARKER] icon tick failed: " + error.GetType().Name);
+            if (_warnings++ < 5) Plugin.Instance?.Log.LogWarning("[HITMARKER] asset tick failed: " + error.GetType().Name);
         }
     }
 
@@ -221,62 +276,127 @@ public sealed class HitMarkerHud : MonoBehaviour
         _count--;
     }
 
+    // ---- painting ---------------------------------------------------------------------------------
     private void OnGUI()
     {
         if (Event.current == null || Event.current.type != EventType.Repaint) return;
         if (!Enabled() || _count == 0) return;
         float now = Time.unscaledTime;
+        // The display resolution still scales the marker, exactly like the sprite painter did.
         float resolution = Mathf.Clamp(Screen.height / 1080f, 0.75f, 1.6f);
-        float baseSize = HitMarkerPolicy.Size(Plugin.HitMarkerSize != null ? Plugin.HitMarkerSize.Value : HitMarkerPolicy.DefaultSize);
-        Color previous = GUI.color;
+        float size = HitMarkerPolicy.Size(Plugin.HitMarkerSize != null ? Plugin.HitMarkerSize.Value : HitMarkerPolicy.DefaultSize);
+        float k = size / HitMarkerPolicy.DefaultSize * resolution;
+        Color previousColor = GUI.color;
+        Matrix4x4 previousMatrix = GUI.matrix;
         try
         {
             // Our own HUD, so a camera/interop failure only skips this frame instead of spamming the log.
             Camera camera = CameraManager.GetCurrentCamera();
             if (camera == null) return;
+            bool hitRebound = HitMarkerMotion.IsRebound(Plugin.HitMarkerHitAnimation != null ? Plugin.HitMarkerHitAnimation.Value : null, false);
+            bool killRebound = HitMarkerMotion.IsRebound(Plugin.HitMarkerKillAnimation != null ? Plugin.HitMarkerKillAnimation.Value : null, true);
             for (int i = 0; i < _count; i++)
             {
                 Marker marker = _markers[i];
-                float alpha = HitMarkerPolicy.Alpha(now - marker.At, HitMarkerPolicy.Lifetime(marker.Kind));
-                if (!HitMarkerPolicy.ShouldDraw(true, marker.Kind, alpha)) continue;
+                // Every marker starts from the frame's original transform: the geometry painter leaves its own
+                // matrix behind for the stroke it just drew, and the next marker must never inherit it.
+                GUI.matrix = previousMatrix;
+                float lifetime = HitMarkerPolicy.Lifetime(marker.Kind);
+                float alpha = HitMarkerPolicy.Alpha(now - marker.At, lifetime);
+                if (!HitMarkerPolicy.ShouldDraw(Plugin.MarkerChannel(marker.Kind), marker.Kind, alpha)) continue;
                 Vector3 screen;
                 try { screen = camera.WorldToScreenPoint(marker.World); }
                 catch (Exception) { continue; }
                 float y = Screen.height - screen.y;
                 if (!HitMarkerPolicy.IsProjectable(screen.z, screen.x, y, Screen.width, Screen.height, 0f)) continue;
-                Texture2D texture = IconFor(marker.Kind);
-                if (texture == null) continue;
-                float size = baseSize * HitMarkerPolicy.SizeScale(marker.Kind) * resolution;
-                var rect = new Rect(screen.x - size * 0.5f, y - size * 0.5f, size, size);
-                Color tint = TintFor(marker.Kind);
-                GUI.color = new Color(tint.r, tint.g, tint.b, alpha);
-                GUI.DrawTexture(rect, texture, ScaleMode.ScaleToFit, true);
+                bool rebound = marker.Kind == HitMarkerKind.Kill ? killRebound : hitRebound;
+                if (UseSprite(marker.Kind)) DrawSprite(marker.Kind, screen.x, y, k, now - marker.At, rebound);
+                else DrawGeometry(marker, screen.x, y, k, rebound, now);
             }
         }
-        finally { GUI.color = previous; }
+        catch (Exception error) { Report("draw", error.GetType().Name); }
+        finally
+        {
+            GUI.color = previousColor;
+            GUI.matrix = previousMatrix;
+        }
     }
 
-    // Colour per state: white normal, BFV orange weakspot, cyan brackets for armour, BFV heavy red for the
-    // kill line. Read through the same hex cache the damage numbers use, so an invalid value falls back.
+    // A custom PNG stays intact. Its envelope follows the selected motion and the original size setting.
+    private void DrawSprite(HitMarkerKind kind, float x, float y, float k, float age, bool rebound)
+    {
+        Texture2D texture = IconFor(kind);
+        if (texture == null) return;
+        bool kill = kind == HitMarkerKind.Kill;
+        int count = HitMarkerMotion.Build(HitMarkerKind.Normal, kill, rebound, age, _strokes);
+        if (count == 0) return;
+        float alpha = _strokes[0].Alpha;
+        float ms = age * 1000f;
+        float scale = rebound ? 1f - 0.14f * Mathf.Min(ms / (kill ? 40f : 34f), 1f)
+            + 0.24f * Mathf.Clamp01((ms - (kill ? 40f : 34f)) / (kill ? 80f : 56f))
+            : 1f + 0.18f * Mathf.Clamp01((ms - (kill ? 55f : 0f)) / (kill ? 120f : 60f));
+        float side = HitMarkerPolicy.DefaultSize * HitMarkerPolicy.SizeScale(kind) * k * scale;
+        var rect = new Rect(x - side * 0.5f, y - side * 0.5f, side, side);
+        Color tint = TintFor(kind);
+        GUI.color = new Color(tint.r, tint.g, tint.b, alpha * tint.a);
+        GUI.DrawTexture(rect, texture, ScaleMode.ScaleToFit, true);
+    }
+
+    // Geometry: one Build per marker, then a quad per stroke with a 0.55 px dark underlay on each side.
+    // The transform is rebuilt once per stroke around that stroke's own midpoint, which is the minimum
+    // number of matrix assignments this painter needs (one per stroke, none per frame).
+    private void DrawGeometry(Marker marker, float x, float y, float k, bool rebound, float now)
+    {
+        bool kill = marker.Kind == HitMarkerKind.Kill;
+        HitMarkerKind part = kill ? marker.Part : marker.Kind;
+        int n = HitMarkerMotion.Build(part, kill, rebound, now - marker.At, _strokes);
+        if (n <= 0) return;
+        Color outer = TintFor(part == HitMarkerKind.None ? HitMarkerKind.Kill : part);
+        Color inner = TintFor(HitMarkerKind.Kill);
+        float pad = UnderlayPixels / Mathf.Max(k, 0.01f);
+        Texture2D white = Texture2D.whiteTexture;
+        if (white == null) return;
+        for (int i = 0; i < n; i++)
+        {
+            MarkerStroke s = _strokes[i];
+            float dx = s.X2 - s.X1;
+            float dy = s.Y2 - s.Y1;
+            float length = Mathf.Sqrt(dx * dx + dy * dy);
+            if (length <= 0.0001f || s.Width <= 0f || s.Alpha <= 0.001f) continue;
+            float angle = Mathf.Atan2(dy, dx) * Mathf.Rad2Deg;
+            float midX = x + (s.X1 + s.X2) * 0.5f * k;
+            float midY = y + (s.Y1 + s.Y2) * 0.5f * k;
+            GUI.matrix = Matrix4x4.TRS(new Vector3(midX, midY, 0f), Quaternion.Euler(0f, 0f, angle), new Vector3(k, k, 1f));
+            Color tint = s.Inner ? inner : outer;
+            float opacity = s.Alpha * tint.a;
+            GUI.color = new Color(6f / 255f, 10f / 255f, 12f / 255f, 0.6f * opacity);
+            GUI.DrawTexture(new Rect(-length * 0.5f, -s.Width * 0.5f - pad, length, s.Width + pad * 2f), white);
+            GUI.color = new Color(tint.r, tint.g, tint.b, opacity);
+            GUI.DrawTexture(new Rect(-length * 0.5f, -s.Width * 0.5f, length, s.Width), white);
+        }
+    }
+
+    // Colour per state, through the same hex cache the damage numbers use. A custom value may carry its own
+    // alpha, and that alpha is honoured here instead of being replaced by 1.
     private Color TintFor(HitMarkerKind kind)
     {
         if (kind == HitMarkerKind.Weakspot)
         {
-            _weakColor.Resolve(Plugin.HitMarkerWeakspotColor != null ? Plugin.HitMarkerWeakspotColor.Value : null, 1f, 0.549f, 0f, 1f);
-            return new Color(_weakColor.Red, _weakColor.Green, _weakColor.Blue, 1f);
+            _weakColor.Resolve(Plugin.HitMarkerWeakspotColor != null ? Plugin.HitMarkerWeakspotColor.Value : null, 1f, 0.71f, 0.28f, 1f);
+            return new Color(_weakColor.Red, _weakColor.Green, _weakColor.Blue, _weakColor.Alpha);
         }
         if (kind == HitMarkerKind.Armor)
         {
-            _armorColor.Resolve(Plugin.HitMarkerArmorColor != null ? Plugin.HitMarkerArmorColor.Value : null, 0.286f, 0.678f, 0.788f, 1f);
-            return new Color(_armorColor.Red, _armorColor.Green, _armorColor.Blue, 1f);
+            _armorColor.Resolve(Plugin.HitMarkerArmorColor != null ? Plugin.HitMarkerArmorColor.Value : null, 0.443f, 0.847f, 0.957f, 1f);
+            return new Color(_armorColor.Red, _armorColor.Green, _armorColor.Blue, _armorColor.Alpha);
         }
         if (kind == HitMarkerKind.Kill)
         {
-            _killColor.Resolve(Plugin.HitMarkerKillColor != null ? Plugin.HitMarkerKillColor.Value : null, 0.725f, 0.157f, 0.157f, 1f);
-            return new Color(_killColor.Red, _killColor.Green, _killColor.Blue, 1f);
+            _killColor.Resolve(Plugin.HitMarkerKillColor != null ? Plugin.HitMarkerKillColor.Value : null, 1f, 0.333f, 0.306f, 1f);
+            return new Color(_killColor.Red, _killColor.Green, _killColor.Blue, _killColor.Alpha);
         }
-        _normalColor.Resolve(Plugin.HitMarkerNormalColor != null ? Plugin.HitMarkerNormalColor.Value : null, 1f, 1f, 1f, 1f);
-        return new Color(_normalColor.Red, _normalColor.Green, _normalColor.Blue, 1f);
+        _normalColor.Resolve(Plugin.HitMarkerNormalColor != null ? Plugin.HitMarkerNormalColor.Value : null, 0.961f, 0.976f, 0.980f, 1f);
+        return new Color(_normalColor.Red, _normalColor.Green, _normalColor.Blue, _normalColor.Alpha);
     }
 
     // ---- patches ---------------------------------------------------------------------------------
@@ -335,14 +455,22 @@ public sealed class HitMarkerHud : MonoBehaviour
         try
         {
             var hud = Instance;
-            if (hud == null) return true;
-            // The armour verdict is answered once per scope; the same scope still identifies the event, so
-            // the paired death indicator of this very damage call resolves the same id (review F3).
+            if (hud == null || isFriendly || !Enabled()) return true;
+            // The part verdict is answered once per scope; the same scope still identifies the event, so the
+            // paired death indicator of this very damage call resolves the same id (review F3).
             bool matched = hud._impacts.TryClaim(Time.frameCount, worldPos.x, worldPos.y, worldPos.z, noDamage,
                 out HitKind scopeKind, out _);
             int identity = hud._impacts.TryIdentify(Time.frameCount, worldPos.x, worldPos.y, worldPos.z, out int impactId)
                 ? impactId : 0;
             if (!HitMarkerPolicy.TryDecide(Enabled(), isFriendly, noDamage, matched, scopeKind, isWeakspot, out HitMarkerKind kind)) return true;
+            if (matched)
+            {
+                hud._impacts.RememberPart(identity, kind);
+                // A hit may arrive after its death, even when only the kill channel is enabled.
+                for (int i = 0; i < hud._count; i++)
+                    if (hud._markers[i].Identity == identity && hud._markers[i].Kind == HitMarkerKind.Kill)
+                        hud._markers[i].Part = kind;
+            }
             return !TryShow(worldPos, kind, identity);
         }
         catch (Exception error)
@@ -354,7 +482,7 @@ public sealed class HitMarkerHud : MonoBehaviour
 
     private static bool ShowDeathIndicatorPrefix(Vector3 worldPos)
     {
-        try { return !TryShowKill(worldPos); }
+        try { if (!Enabled()) return true; return !TryShowKill(worldPos); }
         catch (Exception error)
         {
             Report("kill-indicator", error.GetType().Name);
@@ -367,6 +495,7 @@ public sealed class HitMarkerHud : MonoBehaviour
     {
         var hud = Instance;
         if (hud == null || hud._warnings++ >= 5) return;
-        Plugin.Instance?.Log.LogWarning("[HITMARKER] " + stage + " failed (" + detail + "); that event keeps the vanilla indicator");
+        Plugin.Instance?.Log.LogWarning("[HITMARKER] " + stage + " failed (detail: " + detail + ")" +
+            (stage == "draw" ? "; frame skipped" : "; that event keeps the vanilla indicator"));
     }
 }

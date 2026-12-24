@@ -830,6 +830,31 @@ try {
         throw "CorpseVisualLease.Limit must take (maxDistance, maxSpeed) so the old flat 9 m/s cap cannot flatten the budget; found $limitSignature."
     }
     $launchIl = Get-Instructions (Get-Method $leaseType 'Launch')
+    $sampleIl = Get-Instructions (Get-Method $feedback 'SampleFlight')
+    foreach ($call in @(
+        @{ Il=$applyIl; Name='WaitForMultiplier' }, @{ Il=$applyIl; Name='FlightRoll' },
+        @{ Il=$launchIl; Name='FlightLift' }, @{ Il=$launchIl; Name='FlightForward' },
+        @{ Il=$sampleIl; Name='MaySampleFlight' })) {
+        if ((Find-Indices $call.Il { param($ins) Test-MethodOperand $ins 'HawChow.GTFOKillFeed.FeedbackPolicy' $call.Name }).Count -ne 1) {
+            throw "Missing or repeated flight policy call: $($call.Name)"
+        }
+    }
+    if ((Find-Indices (Get-Instructions (Get-Method $feedback 'LeaseLive')) { param($ins) Test-MethodOperand $ins 'HawChow.GTFOKillFeed.CorpseVisualLease' 'get_HasActiveBody' }).Count -ne 1 -or
+        (Find-Indices (Get-Instructions (Get-Method $leaseType 'get_HasActiveBody')) { param($ins) Test-MethodOperand $ins 'UnityEngine.GameObject' 'get_activeInHierarchy' }).Count -ne 1) {
+        throw 'LeaseLive must also require a live child rigidbody before the activation delay begins.'
+    }
+    if ((Find-Indices $tickIl { param($ins) Test-MethodOperand $ins 'HawChow.GTFOKillFeed.CorpseFeedback' 'SampleFlight' }).Count -ne 1 -or
+        (Find-Indices $sampleIl { param($ins) Test-MethodOperand $ins 'UnityEngine.Rigidbody' 'get_position' }).Count -ne 1 -or
+        (Find-Indices $sampleIl { param($ins) $ins.Operand -is [Mono.Cecil.MethodReference] -and $ins.Operand.Name -like 'set_*' }).Count -ne 0 -or
+        (Find-Indices $launchIl { param($ins) Test-MethodOperand $ins 'UnityEngine.Rigidbody' 'set_velocity' }).Count -ne 1 -or
+        (Find-Indices $applyIl { param($ins) Test-MethodOperand $ins 'UnityEngine.Rigidbody' 'get_velocity' }).Count -ne 1) {
+        throw 'Flight needs one velocity write site, readback and a separate read-only position sample.'
+    }
+    $originStores = @(Find-Indices $launchIl { param($ins) $ins.OpCode.Name -like 'stelem*' -and $ins.Operand -is [Mono.Cecil.TypeReference] -and $ins.Operand.FullName -eq 'UnityEngine.Vector3' })
+    if ($originStores.Count -ne 1) { throw 'Launch needs a per-body travel origin at activation.' }
+    Assert-OperandBefore $launchIl $originStores[0] { param($ins) $ins.OpCode.Name -eq 'ldfld' -and $ins.Operand.Name -eq 'Origins' } 6 'Travel origin must use the same array as Limit.'
+    Assert-OperandBefore $launchIl $originStores[0] { param($ins) Test-MethodOperand $ins 'UnityEngine.Rigidbody' 'get_position' } 10 'Travel starts at the active rigidbody position, never its pooled capture pose.'
+    Write-Host 'FLIGHT_IL=PASS;DIRECTIONAL=1;READBACK=1;SAMPLE=read-only;TRAVEL_ORIGIN=launch'
     if ((Find-Indices $launchIl { param($ins) Test-MethodOperand $ins 'HawChow.GTFOKillFeed.FeedbackPolicy' 'LaunchSpeed' }).Count -gt 0) {
         throw 'CorpseVisualLease.Launch must no longer use the fixed FeedbackPolicy.LaunchSpeed(strength): the speed comes from the budget.'
     }
