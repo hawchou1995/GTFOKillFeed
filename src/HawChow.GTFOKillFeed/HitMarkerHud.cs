@@ -36,6 +36,7 @@ public sealed class HitMarkerHud : MonoBehaviour
         // The identity of the damage event this line belongs to (a never-reused local impact scope id, 0 when
         // the event could not be tied to one). Only an equal identity may merge two events (review F3).
         internal int Identity;
+        internal long Receipt;
     }
 
     // Local damage scopes: published by the KillTracker prefixes (before the original damage call) and
@@ -52,9 +53,12 @@ public sealed class HitMarkerHud : MonoBehaviour
     private bool _iconsLogged;
     private int _warnings;
 
+    private static readonly Func<Marker,float,bool> MarkerExpired = (marker,now) => HudPerfPolicy.Expired(now,marker.At,marker.Kind);
     private readonly Marker[] _markers = new Marker[HitMarkerPolicy.MaxCapacity];
     private int _count;
     private int _fired;
+    private long _nextReceipt;
+    private static bool _runtimeActive;
 
     // One reused stroke buffer for the whole Repaint pass: no allocation per marker, per frame or per event.
     private readonly MarkerStroke[] _strokes = new MarkerStroke[HitMarkerMotion.MaxStrokes];
@@ -73,7 +77,7 @@ public sealed class HitMarkerHud : MonoBehaviour
     private const float UnderlayPixels = 0.55f;
 
     internal static bool Enabled()
-        => Plugin.MasterEnabled && (Plugin.HitMarkerEnabled == null || Plugin.HitMarkerEnabled.Value);
+        => _runtimeActive && Plugin.MasterEnabled && (Plugin.HitMarkerEnabled == null || Plugin.HitMarkerEnabled.Value);
 
     internal static int Fired => Instance != null ? Instance._fired : 0;
     internal static int ActiveMarkers => Instance != null ? Instance._count : 0;
@@ -82,6 +86,7 @@ public sealed class HitMarkerHud : MonoBehaviour
     {
         var hud = Instance;
         if (hud == null) return;
+        NativeDeathVisualBridge.Reset();
         hud._count = 0;
         hud._impacts.Reset();
         Plugin.Instance?.Log.LogInfo("[HITMARKER] cleared (" + reason + ")");
@@ -110,25 +115,53 @@ public sealed class HitMarkerHud : MonoBehaviour
     internal static bool TryShow(Vector3 world, HitMarkerKind kind, int identity)
         => Instance != null && Enabled() && Instance.Submit(world, kind, kind, identity);
 
-    internal static bool TryShowKill(Vector3 world)
+    internal static bool TryShowKill(Vector3 world) => TryShowKill(world, out _, out _);
+
+    internal static bool TryShowKill(Vector3 world,out long receipt,out int identity)
     {
+        receipt=0;identity=0;
         var hud = Instance;
         if (hud == null || !Enabled()) return false;
         // The death indicator of a lethal local blow arrives inside the SAME original damage call as the hit
         // indicator, so it claims the kill half of that one scope. Claiming it is independent of the part
         // half: with the hit channel off, the scope still resolves here exactly once.
-        if (!hud._impacts.TryClaimKill(Time.frameCount, world.x, world.y, world.z, out int identity))
+        if (!hud._impacts.TryClaimKill(Time.frameCount, world.x, world.y, world.z, out identity))
             hud._impacts.TryIdentify(Time.frameCount, world.x, world.y, world.z, out identity);
-        return hud.Submit(world, HitMarkerKind.Kill, hud._impacts.PartFor(identity), identity);
+        return hud.Submit(world, HitMarkerKind.Kill, hud._impacts.PartFor(identity), identity, out receipt);
+    }
+
+    internal static int NativeImpactIdentity(Vector3 world)
+    {
+        var hud=Instance;
+        return hud!=null&&hud._impacts.TryIdentify(Time.frameCount,world.x,world.y,world.z,out int identity)?identity:0;
+    }
+
+    internal static bool NativeDeathDrawable(long receipt)
+    {
+        var hud=Instance;
+        if(hud==null||!Enabled()||!Plugin.MarkerChannel(HitMarkerKind.Kill)||receipt<=0||!hud.IconReady(HitMarkerKind.Kill))return false;
+        float now=Time.unscaledTime;
+        for(int i=0;i<hud._count;i++)
+        {
+            var marker=hud._markers[i];
+            if(marker.Receipt==receipt&&marker.Kind==HitMarkerKind.Kill&&now>=marker.At&&now-marker.At<HitMarkerPolicy.Lifetime(marker.Kind))
+                return TryProject(marker.World,out _);
+        }
+        return false;
     }
 
     private bool Submit(Vector3 world, HitMarkerKind kind, HitMarkerKind part, int identity)
+        => Submit(world,kind,part,identity,out _);
+
+    private bool Submit(Vector3 world, HitMarkerKind kind, HitMarkerKind part, int identity,out long receipt)
     {
-        if (!HitMarkerPolicy.AcceptsSubmission(Plugin.MarkerChannel(kind), kind)) return false;
-        if (!IconReady(kind)) return false;
-        if (!TryProject(world, out _)) return false;
-        HitMarkerAction action = Resolve(world, kind, part, identity, Time.unscaledTime);
-        if (action == HitMarkerAction.Dropped) return false;
+        receipt=0;
+        if (!HitMarkerPolicy.AcceptsSubmission(Plugin.MarkerChannel(kind), kind)){if(kind==HitMarkerKind.Kill)NativeDeathVisualBridge.Trace(NativeDeathTraceReason.SubmitChannel);return false;}
+        if (!IconReady(kind)){if(kind==HitMarkerKind.Kill)NativeDeathVisualBridge.Trace(NativeDeathTraceReason.SubmitIcon);return false;}
+        if (!TryProject(world, out _)){if(kind==HitMarkerKind.Kill)NativeDeathVisualBridge.Trace(NativeDeathTraceReason.SubmitProjection);return false;}
+        HitMarkerAction action = Resolve(world, kind, part, identity, Time.unscaledTime, out receipt);
+        if (action == HitMarkerAction.Dropped){if(kind==HitMarkerKind.Kill)NativeDeathVisualBridge.Trace(NativeDeathTraceReason.SubmitDropped);return false;}
+        if(kind==HitMarkerKind.Kill)NativeDeathVisualBridge.Trace(NativeDeathTraceReason.SubmitAccepted);
         _fired++;
         return true;
     }
@@ -139,8 +172,9 @@ public sealed class HitMarkerHud : MonoBehaviour
     //   * Upgraded (kill after its hit) restarts the line as the kill animation and keeps the proved part;
     //   * Merged (a repeat, or a hit after its own kill) never restarts the animation - a repeated event must
     //     not replay the marker - but a merged hit may still fill in a part the kill could not prove.
-    private HitMarkerAction Resolve(Vector3 world, HitMarkerKind kind, HitMarkerKind part, int identity, float now)
+    private HitMarkerAction Resolve(Vector3 world, HitMarkerKind kind, HitMarkerKind part, int identity, float now, out long receipt)
     {
+        receipt=0;
         int match = -1;
         if (identity > 0)
         {
@@ -158,7 +192,7 @@ public sealed class HitMarkerHud : MonoBehaviour
         {
             case HitMarkerAction.Added:
                 if (_count >= _markers.Length) EvictOldest();
-                _markers[_count++] = new Marker { World = world, Kind = kind, Part = part, At = now, Identity = identity };
+                _markers[_count++] = new Marker { World = world, Kind = kind, Part = part, At = now, Identity = identity, Receipt = receipt = ++_nextReceipt };
                 return action;
             case HitMarkerAction.Upgraded:
                 if (match < 0) return HitMarkerAction.Dropped;
@@ -170,10 +204,12 @@ public sealed class HitMarkerHud : MonoBehaviour
                     Part = part == HitMarkerKind.None ? _markers[match].Part : part,
                     At = now,
                     Identity = identity,
+                    Receipt = receipt = ++_nextReceipt,
                 };
                 return action;
             case HitMarkerAction.Merged:
                 if (match < 0) return HitMarkerAction.Dropped;
+                receipt = _markers[match].Receipt;
                 if (part != HitMarkerKind.None && _markers[match].Part == HitMarkerKind.None)
                 {
                     Marker filled = _markers[match];
@@ -231,7 +267,12 @@ public sealed class HitMarkerHud : MonoBehaviour
         return hash != null && hash != ShippedHashes[SlotFor(kind)];
     }
 
-    private void Update() => TickAssets(Time.unscaledTime);
+    private void Update()
+    {
+        long timing=HudStageTiming.Begin();
+        try { TickAssets(Time.unscaledTime); NativeDeathVisualBridge.Tick(); }
+        finally { HudStageTiming.End(timing,"HitMarkerHud.Update (inclusive)"); }
+    }
 
     private void TickAssets(float now)
     {
@@ -246,6 +287,7 @@ public sealed class HitMarkerHud : MonoBehaviour
                 _armorPath = Path.Combine(_root, HitMarkerPolicy.IconFile(HitMarkerKind.Armor));
                 _killPath = Path.Combine(_root, HitMarkerPolicy.IconFile(HitMarkerKind.Kill));
             }
+            long timing=HudStageTiming.Begin();
             _icons.Tick(HitMarkerPolicy.IconKey(HitMarkerKind.Normal), _normalPath, now);
             _icons.Tick(HitMarkerPolicy.IconKey(HitMarkerKind.Weakspot), _weakPath, now);
             _icons.Tick(HitMarkerPolicy.IconKey(HitMarkerKind.Armor), _armorPath, now);
@@ -254,8 +296,10 @@ public sealed class HitMarkerHud : MonoBehaviour
             _weak = _icons.Texture(HitMarkerPolicy.IconKey(HitMarkerKind.Weakspot));
             _armor = _icons.Texture(HitMarkerPolicy.IconKey(HitMarkerKind.Armor));
             _kill = _icons.Texture(HitMarkerPolicy.IconKey(HitMarkerKind.Kill));
-            for (int i = _count - 1; i >= 0; i--)
-                if (now - _markers[i].At >= HitMarkerPolicy.Lifetime(_markers[i].Kind)) RemoveAt(i);
+            HudStageTiming.End(timing,"HitMarkerHud.icon ticks (inclusive)");
+            timing=HudStageTiming.Begin();
+            _count=HudPerfPolicy.Compact(_markers,_count,now,MarkerExpired);
+            HudStageTiming.End(timing,"HitMarkerHud.expire");
             if (_iconsLogged) return;
             _iconsLogged = true;
             Plugin.Instance?.Log.LogInfo("[HITMARKER] painter=geometry;custom-icons=auto"
@@ -270,12 +314,6 @@ public sealed class HitMarkerHud : MonoBehaviour
         }
     }
 
-    private void RemoveAt(int index)
-    {
-        for (int i = index; i < _count - 1; i++) _markers[i] = _markers[i + 1];
-        _count--;
-    }
-
     // ---- painting ---------------------------------------------------------------------------------
     private void OnGUI()
     {
@@ -288,6 +326,7 @@ public sealed class HitMarkerHud : MonoBehaviour
         float k = size / HitMarkerPolicy.DefaultSize * resolution;
         Color previousColor = GUI.color;
         Matrix4x4 previousMatrix = GUI.matrix;
+        long timing=HudStageTiming.Begin();
         try
         {
             // Our own HUD, so a camera/interop failure only skips this frame instead of spamming the log.
@@ -319,6 +358,7 @@ public sealed class HitMarkerHud : MonoBehaviour
         {
             GUI.color = previousColor;
             GUI.matrix = previousMatrix;
+            HudStageTiming.End(timing,"HitMarkerHud.OnGUI paint");
         }
     }
 
@@ -408,6 +448,7 @@ public sealed class HitMarkerHud : MonoBehaviour
     {
         try
         {
+            _runtimeActive=true;
             Type layer = AccessTools.TypeByName("CrosshairGuiLayer");
             if (layer == null)
             {
@@ -427,10 +468,11 @@ public sealed class HitMarkerHud : MonoBehaviour
             else log?.LogWarning("[HITMARKER] CrosshairGuiLayer.ShowHitIndicator missing; hit lines keep the vanilla indicator");
             if (death != null && deathPrefix != null)
             {
-                harmony.Patch(death, prefix: new HarmonyMethod(deathPrefix));
+                harmony.Patch(death, prefix: new HarmonyMethod(deathPrefix), finalizer: new HarmonyMethod(typeof(NativeDeathVisualBridge), nameof(NativeDeathVisualBridge.WrapperFinalizer)));
                 patched++;
             }
             else log?.LogWarning("[HITMARKER] CrosshairGuiLayer.ShowDeathIndicator missing; the vanilla kill line stays");
+            NativeDeathVisualBridge.Install(harmony,log);
             log?.LogInfo(patched == 2
                 ? "[HITMARKER] vanilla hit/kill indicators replaced on 2 world-position entry points (anchor=impact)"
                 : "[HITMARKER] only " + patched + " of 2 world-position entry points could be replaced; the rest stays vanilla");
@@ -482,12 +524,17 @@ public sealed class HitMarkerHud : MonoBehaviour
 
     private static bool ShowDeathIndicatorPrefix(Vector3 worldPos)
     {
-        try { if (!Enabled()) return true; return !TryShowKill(worldPos); }
-        catch (Exception error)
-        {
-            Report("kill-indicator", error.GetType().Name);
-            return true;
-        }
+        NativeDeathVisualBridge.WrapperEnter();
+        long receipt=0;int identity=0;bool replaced=false;
+        try { if (Enabled()) replaced=TryShowKill(worldPos,out receipt,out identity); return !replaced; }
+        catch (Exception error) { Report("kill-indicator", error.GetType().Name); return true; }
+        finally { NativeDeathVisualBridge.WrapperDecision(worldPos,replaced,receipt,identity); }
+    }
+
+    internal static void ShutdownNativeDeath()
+    {
+        _runtimeActive=false;
+        NativeDeathVisualBridge.Shutdown();
     }
 
     // Bounded diagnostics: a repeated failure must not turn into a log flood either.
@@ -499,3 +546,5 @@ public sealed class HitMarkerHud : MonoBehaviour
             (stage == "draw" ? "; frame skipped" : "; that event keeps the vanilla indicator"));
     }
 }
+
+

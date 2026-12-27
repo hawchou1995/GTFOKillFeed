@@ -7,6 +7,28 @@ internal static class Program
 
     private static void Main()
     {
+        HudPerfTests.Run(Check);
+        Check(NativeDeathVisualPolicy.WrapperRoute(0,0,false,0,0,0)==0,"native death unwrapped submits once");
+        Check(NativeDeathVisualPolicy.WrapperRoute(1,0,false,0,0,0)==-1,"wrapper native fallback must not enqueue again");
+        Check(NativeDeathVisualPolicy.WrapperRoute(0,1,false,0,0,0)==-1,"rejected wrapper keeps vanilla");
+        Check(NativeDeathVisualPolicy.WrapperRoute(0,1,true,17,9,9)==17,"exact accepted wrapper receipt reused");
+        Check(NativeDeathVisualPolicy.WrapperRoute(0,1,true,17,9,10)==-1,"different impact must not suppress");
+        Check(NativeDeathVisualPolicy.WrapperRoute(0,2,true,17,9,9)==-1,"ambiguous wrapper records keep stock");
+        Check(NativeDeathVisualPolicy.WrapperRoute(0,1,true,17,0,0)==-1,"no exact impact evidence keeps stock");
+        var trace=new NativeDeathTraceBudget();int traces=0;for(int r=0;r<(int)NativeDeathTraceReason.Max;r++)for(int j=0;j<4;j++)if(trace.TryTake((NativeDeathTraceReason)r))traces++;Check(traces==32&&!trace.TryTake((NativeDeathTraceReason)(-1))&&!trace.TryTake(NativeDeathTraceReason.Max),"native death diagnostic bounded without invalid index access");
+        trace=new NativeDeathTraceBudget();Check(trace.TryTake(NativeDeathTraceReason.FirstYield)&&trace.TryTake(NativeDeathTraceReason.FirstYield)&&!trace.TryTake(NativeDeathTraceReason.FirstYield)&&trace.TryTake(NativeDeathTraceReason.OwnerRejected),"per-reason trace limit preserves differing failure reasons");
+        for(int bits=0;bits<32;bits++) Check(NativeDeathVisualPolicy.Begin((bits&1)!=0,(bits&2)!=0,(bits&4)!=0,(bits&8)!=0,(bits&16)!=0)==(bits==27),"death-specific initial accepted scope truth table");
+        for(int bits=0;bits<16;bits++)
+        {
+            Check(NativeDeathVisualPolicy.Hide((bits&1)!=0,(bits&2)!=0,(bits&4)!=0,(bits&8)!=0)==(bits==15),"yielded exact scope plus drawable custom kill channel truth table");
+            Check(NativeDeathVisualPolicy.Restore((bits&1)!=0,(bits&2)!=0,(bits&4)!=0,(bits&8)!=0)==(bits==15),"restore exact same owner/iterator+coroutine/frame/color only");
+        }
+        Check(!NativeDeathVisualPolicy.CanMaskBound(false,true),"first yielded frame has no provable binding: keep stock");
+        Check(!NativeDeathVisualPolicy.CanMaskBound(true,false),"new/changed coroutine cannot retain previous mask");
+        Check(NativeDeathVisualPolicy.CanMaskBound(true,true),"only a positively bound current coroutine may own a mask");
+        Check(!NativeDeathVisualPolicy.SamePosition(float.NaN,0,0,0,0,0),"nonfinite ownership rejected");
+        Check(!NativeDeathVisualPolicy.SamePosition(1,2,3,1,2,3.01f),"moved/reused marker cannot inherit scope");
+        Check(NativeDeathVisualPolicy.SamePosition(1,2,3,1,2,3),"same finite origin");
         var weakLethal = KillPolicy.ClassifyLethalHit(true, 10f, 0f, true, true);
         Check(weakLethal.Credited && weakLethal.Kind == KillKind.Weakspot, "lethal observed weakspot hit selects weak icon");
 
@@ -390,6 +412,8 @@ internal static class Program
         StaggerInkTests.Run(Check);
         DamageNumberPaintTests.Run(Check);
         KillCounterTests.Run(Check);
+        KillCounterWindowRegressionTests.Run(Check);
+        HostKillAttributionTests.Run(Check);
         DamageNumberOpacityTests.Run(Check);
         HitSoundPolicyTests.Run(Check);
         HitSoundAssetTests.Run(Check);
@@ -431,3 +455,5 @@ internal static class Program
 
     private static bool Near(float a, float b, float tolerance = 0.0005f) => Math.Abs(a - b) <= tolerance;
 }
+
+

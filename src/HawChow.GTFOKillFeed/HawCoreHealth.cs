@@ -45,8 +45,12 @@ public static class HawCoreHealthLink
     private const string PluginTypeName = "HawCore.HawCorePlugin";
 
     private static IHawCoreHealthLink active;
+    private static long _nextProbeTick;
     private static int _degradeLogged;
     private static int _failureLogged;
+    private static Action<string> _log;
+    // 1.2.55: bounded, redacted health-source receipts distinguish Host / local fallback / failure.
+    private static readonly RepeatedLogBudget HealthSourceBudget = new RepeatedLogBudget();
 
     public static bool Attached => active != null;
 
@@ -54,6 +58,8 @@ public static class HawCoreHealthLink
 
     public static void Attach(Func<IHawCoreHealthLink> discover, Action<string> log)
     {
+        _log = log;
+        Volatile.Write(ref _nextProbeTick, Environment.TickCount64 + 1000L);
         IHawCoreHealthLink found = null;
         try
         {
@@ -76,12 +82,29 @@ public static class HawCoreHealthLink
         log?.Invoke($"[HAWCORE] attached HawCore {found.Version}; KillFeed prefers Host health, then local health fallback.");
     }
 
-    public static void Detach() => active = null;
+    public static void Detach()
+    {
+        active = null;
+        _log = null;
+    }
 
     public static void ResetLogBudget()
     {
         Interlocked.Exchange(ref _failureLogged, 0);
         Interlocked.Exchange(ref _degradeLogged, 0);
+        HealthSourceBudget.Reset();
+        Volatile.Write(ref _nextProbeTick, 0L);
+    }
+
+    public static void ReportSummary()
+    {
+        if (HealthSourceBudget.Suppressed > 0)
+            _log?.Invoke($"[HAWCORE] health-diagnostics=summary;seen={HealthSourceBudget.Seen};printed={HealthSourceBudget.Printed};suppressed={HealthSourceBudget.Suppressed};policy=first-3-and-every-100-per-reason");
+    }
+
+    private static void NoteSource(string reason)
+    {
+        if (HealthSourceBudget.TryLog(reason)) _log?.Invoke("[HAWCORE] health-source=" + reason);
     }
 
     // Pure source selection: Host (non-stale, usable max) > local reading, labelled DamageSyncCompat
@@ -89,26 +112,87 @@ public static class HawCoreHealthLink
     // snapshot never replaces the local reading; an unusable local reading is marked Stale.
     public static HealthReading Read(long enemyId, float localHealth, float localMaxHealth, bool localUsable, bool damageSyncPresent)
     {
-        var core = active;
-        if (core != null)
+        if (enemyId <= 0L)
+        {
+            NoteSource("fallback;reason=invalid-id");
+            return Local(localHealth, localMaxHealth, localUsable, damageSyncPresent);
+        }
+        var core = RefreshActive();
+        if (core == null) NoteSource("fallback;reason=core-absent");
+        else
         {
             try
             {
-                if (core.TryGetHostHealth(enemyId, out var host) && host.Origin == HealthOrigin.Host
-                    && !host.Stale && host.MaxHealth > 0f)
+                if (core.TryGetHostHealth(enemyId, out var host))
                 {
-                    return new HealthReading(host.Health, host.MaxHealth, HealthOrigin.Host, false);
+                    string reason = host.Stale ? "host-stale"
+                        : host.Origin != HealthOrigin.Host ? "host-origin-not-host"
+                        : host.MaxHealth <= 0f || !float.IsFinite(host.MaxHealth) ? "host-invalid-max"
+                        : host.Health < 0f || !float.IsFinite(host.Health) ? "host-invalid-health"
+                        : null;
+                    if (reason == null)
+                    {
+                        NoteSource("host");
+                        return new HealthReading(host.Health, host.MaxHealth, HealthOrigin.Host, false);
+                    }
+                    NoteSource("fallback;reason=" + reason);
                 }
+                else NoteSource("fallback;reason=host-missing");
             }
             catch (Exception error)
             {
                 if (Interlocked.Exchange(ref _failureLogged, 1) == 0)
-                {
                     System.Diagnostics.Debug.WriteLine("[HAWCORE] host health read failed: " + error.GetType().Name);
-                }
+                NoteSource("failed;reason=host-read-exception;" + error.GetType().Name);
             }
         }
 
+        HealthReading result = Local(localHealth, localMaxHealth, localUsable, damageSyncPresent);
+        if (core != null)
+            NoteSource("fallback;reason=local;" + (result.Stale ? "local-stale"
+                : result.Origin == HealthOrigin.DamageSyncCompat ? "damagesync-compat" : "local-fallback"));
+        return result;
+    }
+
+    // Keeps the cached link in sync with the live HawCore plugin: HawCore can unload/reload while
+    // KillFeed stays loaded, replacing its Consumer instance (a cached consumer would stay silent).
+    private static IHawCoreHealthLink RefreshActive()
+    {
+        var core = active;
+        if (core != null && !(core is ReflectionHawCoreHealth)) return core;
+        var now = Environment.TickCount64;
+        if (now < Volatile.Read(ref _nextProbeTick)) return core;
+        Volatile.Write(ref _nextProbeTick, now + 1000L);
+        IHawCoreHealthLink fresh = null;
+        try { fresh = Discover(); } catch { fresh = null; }
+        if (fresh == null)
+        {
+            if (core != null)
+            {
+                active = null;
+                _log?.Invoke("[HAWCORE] cached HawCore consumer is gone (plugin unloaded); KillFeed falls back to local health.");
+            }
+            return null;
+        }
+        if (core is ReflectionHawCoreHealth cached && ReferenceEquals(cached.Consumer, ((ReflectionHawCoreHealth)fresh).Consumer))
+        {
+            return cached;
+        }
+        active = fresh;
+        if (core != null)
+        {
+            _log?.Invoke($"[HAWCORE] re-attached HawCore {fresh.Version} after plugin reload; KillFeed prefers Host health again.");
+        }
+        else
+        {
+            Interlocked.Exchange(ref _degradeLogged, 0);
+            _log?.Invoke($"[HAWCORE] attached HawCore {fresh.Version}; KillFeed prefers Host health, then local health fallback.");
+        }
+        return fresh;
+    }
+
+    private static HealthReading Local(float localHealth, float localMaxHealth, bool localUsable, bool damageSyncPresent)
+    {
         if (!localUsable)
             return new HealthReading(localHealth, localMaxHealth, HealthOrigin.LocalFallback, true);
         return new HealthReading(localHealth, localMaxHealth,
@@ -179,6 +263,7 @@ internal sealed class ReflectionHawCoreHealth : IHawCoreHealthLink
     private readonly Type keyType;
     private readonly Type viewType;
     private readonly MethodInfo tryGetHostHealth;
+    internal object Consumer => consumer;
 
     internal ReflectionHawCoreHealth(object consumer)
     {

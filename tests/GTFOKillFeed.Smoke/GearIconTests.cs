@@ -96,24 +96,22 @@ internal static class GearIconTests
         // F9 preview cards have no lethal event, so their gear identity must come from the same
         // equipped-gear attribution path as combat cards (checksum, icon path, delayed generation).
         DirectoryInfo root = new DirectoryInfo(AppContext.BaseDirectory);
-        while (root != null && !File.Exists(Path.Combine(root.FullName, "GTFOKillFeed.csproj")) && !File.Exists(Path.Combine(root.FullName, "src", "GTFOKillFeed.csproj"))) root = root.Parent;
+        while (root != null && !File.Exists(Path.Combine(root.FullName, "GTFOKillFeed.csproj"))) root = root.Parent;
         if (root == null) throw new InvalidOperationException("gear icon source root missing");
-        string sourceRoot = Path.Combine(root.FullName, "src", "HawChow.GTFOKillFeed");
-        if (!Directory.Exists(sourceRoot)) sourceRoot = Directory.Exists(Path.Combine(root.FullName, "HawChow.GTFOKillFeed")) ? Path.Combine(root.FullName, "HawChow.GTFOKillFeed") : root.FullName;
-        string tracker = File.ReadAllText(Path.Combine(sourceRoot, "KillTracker.cs"));
+        string tracker = File.ReadAllText(Path.Combine(root.FullName, "KillTracker.cs"));
         int addStart = tracker.IndexOf("internal static void AddPreview", StringComparison.Ordinal);
         int addEnd = tracker.IndexOf("// The head point uses exactly the helper", addStart, StringComparison.Ordinal);
         string addPreview = addStart >= 0 && addEnd > addStart ? tracker.Substring(addStart, addEnd - addStart) : string.Empty;
         check(addPreview.Contains("CardAttribution.Preview(") && !addPreview.Contains("new GearCredit("),
             "f9 preview: preview cards must take equipped gear identity/icon from the shared attribution path, not a zero-checksum GearCredit");
-        string attribution = File.ReadAllText(Path.Combine(sourceRoot, "CardAttribution.cs"));
+        string attribution = File.ReadAllText(Path.Combine(root.FullName, "CardAttribution.cs"));
         int previewStart = attribution.IndexOf("internal static GearCredit Preview(", StringComparison.Ordinal);
         int previewEnd = attribution.IndexOf("internal static GearCredit Capture", previewStart, StringComparison.Ordinal);
         string previewBody = previewStart >= 0 && previewEnd > previewStart ? attribution.Substring(previewStart, previewEnd - previewStart) : string.Empty;
         check(previewBody.Contains("Credit(origin, item)") && previewBody.Contains("GearIconApi.RequestIcon(range)")
             && previewBody.Contains("new GearCredit(origin, fallbackName, checksum, path)"),
             "f9 preview: preview attribution shares the combat credit/request path and keeps a labelled placeholder when no gear resolves");
-        string hud = File.ReadAllText(Path.Combine(sourceRoot, "KillHud.cs"));
+        string hud = File.ReadAllText(Path.Combine(root.FullName, "KillHud.cs"));
         int tickStart = hud.IndexOf("private void TickCardIcons", StringComparison.Ordinal);
         string tick = tickStart >= 0 ? hud.Substring(tickStart) : string.Empty;
         check(tick.Contains("GearIconPolicy.ShouldRequestGeneration(source.GearChecksum, path)")

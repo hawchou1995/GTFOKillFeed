@@ -29,16 +29,19 @@ public sealed class KillHud : MonoBehaviour
     private int _layoutLogs;
     private readonly System.Collections.Generic.Dictionary<string, float> _gearProbeAt = new();
     private readonly System.Collections.Generic.HashSet<string> _gearUnresolvedLogged = new();
-    private readonly System.Collections.Generic.HashSet<string> _gearResolvedLogged = new();
+    private readonly System.Collections.Generic.HashSet<(string Key,string Path)> _gearResolvedLogged = new();
     internal static KillHud Instance;
     public KillHud(IntPtr pointer) : base(pointer) { }
     private void Update()
     {
+        long updateTiming=HudStageTiming.Begin();
         try
         {
             float now = Time.unscaledTime;
+            long timing=HudStageTiming.Begin();
             EnemyNames.Tick(now);
             Plugin.TickConfigHotReload(now);
+            HudStageTiming.End(timing,"KillHud.names/config");
             if (!Plugin.MasterEnabled)
             {
                 if (_masterActive)
@@ -54,24 +57,34 @@ public sealed class KillHud : MonoBehaviour
                 _masterActive = true;
                 KillTracker.ObserveState(GameStateManager.CurrentStateName);
             }
+            timing=HudStageTiming.Begin();
             DamageNumbers.Tick(now); CorpseFeedback.Tick(now); TeammateMarks.Tick(now, _visible);
+            HudStageTiming.End(timing,"KillHud.damage/corpse/teammates");
+            timing=HudStageTiming.Begin();
             TickCardIcons(now);
+            HudStageTiming.End(timing,"KillHud.card icons (inclusive)");
+            timing=HudStageTiming.Begin();
             KillIconHud.Tick(now);
             KillCounterHud.Tick(now);
+            HudStageTiming.End(timing,"KillHud.head icons/counter");
             if (!Plugin.Enabled.Value) return;
             if (Plugin.ToggleKey.Value != KeyCode.None && Input.GetKeyDown(Plugin.ToggleKey.Value)) _visible = !_visible;
             if (Plugin.PreviewKey.Value != KeyCode.None && Input.GetKeyDown(Plugin.PreviewKey.Value))
             {
                 KillTracker.AddPreview(false); KillTracker.AddPreview(true); DamageNumbers.Preview();
             }
+            timing=HudStageTiming.Begin();
             EnemyBar.Tick(now, _visible);
+            HudStageTiming.End(timing,"KillHud.enemy bar");
         }
         catch (Exception error) { Warn("update", error.Message); }
+        finally { HudStageTiming.End(updateTiming,"KillHud.Update (inclusive)"); }
     }
     private void OnGUI()
     {
         if (!_visible || Plugin.Enabled == null || !Plugin.Enabled.Value || Event.current.type != EventType.Repaint) return;
         Color previous = GUI.color;
+        long timing=HudStageTiming.Begin();
         try
         {
             bool cardStyleWork = _styleStep < 4;
@@ -87,7 +100,7 @@ public sealed class KillHud : MonoBehaviour
             DrawCards();
         }
         catch (Exception error) { Warn("draw", error.Message); }
-        finally { GUI.color = previous; }
+        finally { GUI.color = previous; HudStageTiming.End(timing,"KillHud.OnGUI paint"); }
     }
     private static string CardTitle(KillCard card)
     {
@@ -471,7 +484,7 @@ public sealed class KillHud : MonoBehaviour
                     Plugin.Instance?.Log.LogWarning($"[HUD] gear icon unresolved;key={source.IconKey};placeholder=kept");
                 continue;
             }
-            if (_gearResolvedLogged.Add(source.IconKey + "|" + path))
+            if (_gearResolvedLogged.Add((source.IconKey,path)))
                 Plugin.Instance?.Log.LogInfo($"[HUD] gear icon path resolved;key={source.IconKey};file={HotReloadPolicy.SafeFileName(path)}");
             _icons.Tick(source.IconKey, path, now);
         }

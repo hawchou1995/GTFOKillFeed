@@ -302,6 +302,7 @@ internal sealed class KillCard
     internal readonly GearCredit Source;
     internal readonly bool Estimated;
     internal readonly KillEvidence Ticket;
+    internal readonly bool AuthorityCard; // 1.2.55: authority-only card; never inherits an estimate's weapon
     internal bool LayoutLogged;
     // Owned by the queue entry, never by an enemy or a process-wide name cache.
     internal (int Revision, float Limit, KillCard Card) Presentation = default;
@@ -310,7 +311,7 @@ internal sealed class KillCard
     internal KillCard(KillKind kind, KillTier tier, string enemyName, float distanceMeters, float healthMax, float createdAt,
         float maxDistance = KillDefaults.MaxDistance, uint enemyDataId = 0, KillFlight flight = KillFlight.None,
         int iconToken = 0, float iconExpiresAt = 0f, GearCredit source = default,
-        bool estimated = false, KillEvidence ticket = null)
+        bool estimated = false, KillEvidence ticket = null, bool authorityCard = false)
     {
         Kind = kind;
         Tier = tier;
@@ -328,6 +329,7 @@ internal sealed class KillCard
         Source = source;
         Estimated = estimated;
         Ticket = ticket;
+        AuthorityCard = authorityCard;
     }
 
     // Copy with a re-resolved name/ceiling. Used while drawing so a language/name-table/distance
@@ -335,12 +337,19 @@ internal sealed class KillCard
     // presents it) is preserved, so a re-drawn card can never lose its fallback link.
     internal KillCard WithPresentation(string displayName, float maxDistance)
         => new KillCard(Kind, Tier, displayName, DistanceMeters, HealthMax, CreatedAt, maxDistance, EnemyDataId, Flight,
-            IconToken, IconExpiresAt, Source, Estimated, Ticket);
+            IconToken, IconExpiresAt, Source, Estimated, Ticket, AuthorityCard);
 
     internal KillCard ReplaceEstimate(KillCard earlier)
         => new KillCard(Kind, Tier, RawName ?? EnemyName, DistanceMeters, HealthMax, earlier.CreatedAt,
             KillDefaults.MaxDistance, EnemyDataId, Flight, IconToken, IconExpiresAt,
             Source.Origin == GearOrigin.Unknown ? earlier.Source : Source) { LayoutLogged = earlier.LayoutLogged };
+
+    // 1.2.55: an authority-only card has no weapon proof. It replaces the estimate's time/tier but
+    // never inherits the estimate's weapon as if it were the current hand-held gear.
+    internal KillCard ReplaceEstimateWithoutSource(KillCard earlier)
+        => new KillCard(Kind, Tier, RawName ?? EnemyName, DistanceMeters, HealthMax, earlier.CreatedAt,
+            KillDefaults.MaxDistance, EnemyDataId, Flight, IconToken, IconExpiresAt,
+            authorityCard: true) { LayoutLogged = earlier.LayoutLogged };
 }
 
 internal readonly struct VisibleKillCard
@@ -400,7 +409,7 @@ internal sealed class KillCardQueue
             {
                 KillCard previous = _cards[i];
                 if (!previous.Estimated || !ReferenceEquals(previous.Ticket, card.Ticket)) continue;
-                _cards[i] = card.ReplaceEstimate(previous);
+                _cards[i] = card.AuthorityCard ? card.ReplaceEstimateWithoutSource(previous) : card.ReplaceEstimate(previous);
                 return true;
             }
             // An already evicted, expired or suppressed estimate must not replay as another kill.

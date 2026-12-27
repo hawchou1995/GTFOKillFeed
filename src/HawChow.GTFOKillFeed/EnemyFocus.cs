@@ -1,19 +1,22 @@
 using System;
+#if !FOCUS_POLICY_ONLY
 using System.Collections.Generic;
+using System.Globalization;
 using Enemies;
 using GameData;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using Player;
 using UnityEngine;
+#endif
 
 namespace HawChow.GTFOKillFeed;
 
+#if !FOCUS_POLICY_ONLY
 // Resolves the one enemy the crosshair is actually pointing at, and the world point above its head.
 // Everything here is read-only: no damage calls, no network packets, no Harmony patches.
 internal static class EnemyFocus
 {
     private const int RayBufferSize = 48;
-    private const float BlockerTolerance = 0.05f;
     private const float HeadPaddingMetres = 0.12f;
     // Renderer bounds in GTFO can be inflated by clothing and effect renderers to several metres,
     // sometimes tens of metres, so they are only trusted inside this window around the anchor.
@@ -45,6 +48,20 @@ internal static class EnemyFocus
     internal static Vector3 HitPoint { get; private set; }
     internal static bool HitIsWeakspot { get; private set; }
     internal static float BackDot { get; private set; } = float.NaN;
+    // Scan bookkeeping for the bounded diagnostic: the nearest solid blocker and the target hit that
+    // produced this frame's outcome, plus how many exclusive transparent window hits were skipped.
+    internal static int SkippedWindowHits => _skippedWindowHits;
+    private static readonly FocusRayHit[] HitBuffer = new FocusRayHit[RayBufferSize];
+    private static readonly EnemyAgent[] HitEnemies = new EnemyAgent[RayBufferSize];
+    private static readonly Collider[] HitColliders = new Collider[RayBufferSize];
+    private static readonly Vector3[] HitPoints = new Vector3[RayBufferSize];
+    private static int _skippedWindowHits;
+    private static float _firstBlockerDistance = float.PositiveInfinity;
+    private static string _firstBlockerName = string.Empty;
+    private static float _targetHitDistance = float.PositiveInfinity;
+    private static string _targetHitName = string.Empty;
+    private static float _scanLogAt = float.NegativeInfinity;
+    private static readonly DiagnosticBudget ScanDiagnosticBudget = new();
     internal static void Reset()
     {
         Target = null;
@@ -59,6 +76,8 @@ internal static class EnemyFocus
         HitPoint = Vector3.zero;
         HitIsWeakspot = false;
         BackDot = float.NaN;
+        ResetScanDiagnostic();
+        _scanLogAt = float.NegativeInfinity;
     }
 
     internal static void Update(float configuredMaxDistance)
@@ -72,6 +91,7 @@ internal static class EnemyFocus
         HitPoint = Vector3.zero;
         HitIsWeakspot = false;
         BackDot = float.NaN;
+        ResetScanDiagnostic();
         float maxDistance = BarPolicy.MaxDistance(configuredMaxDistance);
         try
         {
@@ -125,7 +145,7 @@ internal static class EnemyFocus
                 | LayerManager.MASK_ENEMY_DAMAGABLE;
             MaskValue = mask;
 
-            Scan(origin, direction, maxDistance, mask, out EnemyAgent nearest, out float nearestDistance, out float blocker, out Vector3 nearestPoint, out Collider nearestCollider);
+            Scan(origin, direction, maxDistance, mask, out EnemyAgent nearest, out float nearestDistance, out float blocker, out Vector3 nearestPoint, out Collider nearestCollider, recordDiagnostic: true);
             if (nearest == null)
             {
                 // No enemy collider answered the curated masks, so probe the enemy layers directly.
@@ -136,8 +156,8 @@ internal static class EnemyFocus
                     | LayerBit(LayerManager.LAYER_ENEMY_DAMAGABLE)
                     | LayerManager.MASK_ENEMY
                     | LayerManager.MASK_ENEMY_DAMAGABLE;
-                Scan(origin, direction, maxDistance, enemyMask, out EnemyAgent fallback, out float fallbackDistance, out _, out Vector3 fallbackPoint, out Collider fallbackCollider);
-                if (fallback != null && fallbackDistance <= curatedBlocker + BlockerTolerance)
+                Scan(origin, direction, maxDistance, enemyMask, out EnemyAgent fallback, out float fallbackDistance, out _, out Vector3 fallbackPoint, out Collider fallbackCollider, recordDiagnostic: false);
+                if (fallback != null && fallbackDistance <= curatedBlocker + FocusRayPolicy.BlockerTolerance)
                 {
                     nearest = fallback;
                     nearestDistance = fallbackDistance;
@@ -152,7 +172,7 @@ internal static class EnemyFocus
                 Reason = "no-enemy";
                 return;
             }
-            if (nearestDistance > blocker + BlockerTolerance)
+            if (FocusRayPolicy.IsBlocked(nearestDistance, blocker))
             {
                 Reason = "blocked";
                 return;
@@ -177,11 +197,15 @@ internal static class EnemyFocus
             Distance = 0f;
             Reason = "error:" + error.GetType().Name;
         }
+        finally
+        {
+            ReportScanDiagnostic();
+        }
     }
 
     private static void Scan(Vector3 origin, Vector3 direction, float maxDistance, int mask,
         out EnemyAgent nearest, out float nearestDistance, out float blocker,
-        out Vector3 nearestPoint, out Collider nearestCollider)
+        out Vector3 nearestPoint, out Collider nearestCollider, bool recordDiagnostic)
     {
         nearest = null;
         nearestDistance = float.PositiveInfinity;
@@ -190,29 +214,131 @@ internal static class EnemyFocus
         nearestCollider = null;
         int count = Physics.RaycastNonAlloc(origin, direction, Hits, maxDistance, mask, QueryTriggerInteraction.Ignore);
         if (count <= 0) return;
-        HitsSeen += count;
+        if (recordDiagnostic) HitsSeen += count;
         int bounded = count < Hits.Length ? count : Hits.Length;
+        if (bounded > HitBuffer.Length) bounded = HitBuffer.Length;
+        int used = 0;
         for (int i = 0; i < bounded; i++)
         {
             RaycastHit hit = Hits[i];
             Collider collider = hit.collider;
             if (collider == null) continue;
             Transform hitTransform = collider.transform;
-            if (hitTransform == null || IsSelf(hitTransform)) continue;
-            float distance = hit.distance;
-            if (!KillPolicy.IsFinite(distance) || distance < 0f) continue;
-            if (distance < blocker) blocker = distance;
-            EnemyAgent enemy = Resolve(collider);
-            if (enemy == null) continue;
-            EnemyHits++;
-            if (distance < nearestDistance)
+            if (hitTransform == null) continue;
+            bool self = IsSelf(hitTransform);
+            EnemyAgent enemy = self ? null : Resolve(collider);
+            HitBuffer[used] = new FocusRayHit
             {
-                nearestDistance = distance;
-                nearest = enemy;
-                nearestPoint = hit.point;
-                nearestCollider = collider;
+                Distance = hit.distance,
+                IsSelf = self,
+                IsEnemy = enemy != null,
+                IsExclusiveTransparentWindow = !self && IsExclusiveTransparentWindow(collider),
+            };
+            HitEnemies[used] = enemy;
+            HitColliders[used] = collider;
+            HitPoints[used] = hit.point;
+            used++;
+        }
+        if (used <= 0) return;
+        FocusRayOutcome outcome = FocusRayPolicy.Resolve(HitBuffer, used);
+        blocker = outcome.BlockerDistance;
+        if (recordDiagnostic)
+        {
+            EnemyHits += outcome.EnemyHits;
+            _skippedWindowHits += outcome.SkippedWindowHits;
+            if (outcome.BlockerIndex >= 0 && outcome.BlockerDistance < _firstBlockerDistance)
+            {
+                _firstBlockerDistance = outcome.BlockerDistance;
+                _firstBlockerName = SafeName(HitColliders[outcome.BlockerIndex]);
             }
         }
+        if (outcome.NearestIndex >= 0)
+        {
+            nearest = HitEnemies[outcome.NearestIndex];
+            nearestDistance = outcome.NearestDistance;
+            nearestPoint = HitPoints[outcome.NearestIndex];
+            nearestCollider = HitColliders[outcome.NearestIndex];
+            if (recordDiagnostic && outcome.NearestDistance < _targetHitDistance)
+            {
+                _targetHitDistance = outcome.NearestDistance;
+                _targetHitName = SafeName(nearestCollider);
+            }
+        }
+    }
+
+    // Gathers the resource-proven fields of a candidate collider and hands them to the pure window policy.
+    // The cheap mesh-collider + node-name test runs first, so ordinary walls/doors never pay for component
+    // lookups; anything that cannot be proven to be the exclusive transparent glass pane stays a blocker.
+    private static bool IsExclusiveTransparentWindow(Collider collider)
+    {
+        try
+        {
+            MeshCollider meshCollider = collider.TryCast<MeshCollider>();
+            if (meshCollider == null) return false;
+            GameObject go = meshCollider.gameObject;
+            if (go == null) return false;
+            if (!string.Equals(go.name, WindowColliderPolicy.WindowNodeName, StringComparison.Ordinal)) return false;
+            MeshFilter filter = go.GetComponent<MeshFilter>();
+            MeshRenderer renderer = go.GetComponent<MeshRenderer>();
+            if (filter == null || renderer == null) return false;
+            Mesh shared = meshCollider.sharedMesh;
+            Mesh filterMesh = filter.sharedMesh;
+            IntPtr sharedPointer = shared != null ? shared.Pointer : IntPtr.Zero;
+            IntPtr filterPointer = filterMesh != null ? filterMesh.Pointer : IntPtr.Zero;
+            Material[] materials = renderer.sharedMaterials;
+            var probe = new WindowColliderProbe
+            {
+                IsMeshCollider = true,
+                NodeName = go.name,
+                MeshName = shared != null ? shared.name : null,
+                ColliderMeshPointer = sharedPointer,
+                FilterMeshPointer = filterPointer,
+                SubMeshCount = shared != null ? shared.subMeshCount : -1,
+                MaterialCount = materials != null ? materials.Length : 0,
+                MaterialName = materials != null && materials.Length == 1 && materials[0] != null ? materials[0].name : null,
+                ColliderCountOnNode = go.GetComponentsInChildren<Collider>(true).Length,
+            };
+            return WindowColliderPolicy.IsExclusiveTransparentWindow(probe);
+        }
+        catch { return false; }
+    }
+
+    private static void ResetScanDiagnostic()
+    {
+        _skippedWindowHits = 0;
+        _firstBlockerDistance = float.PositiveInfinity;
+        _firstBlockerName = string.Empty;
+        _targetHitDistance = float.PositiveInfinity;
+        _targetHitName = string.Empty;
+    }
+
+    private static string SafeName(Collider collider)
+    {
+        try { return collider != null && !string.IsNullOrEmpty(collider.name) ? collider.name : "?"; }
+        catch { return "?"; }
+    }
+
+    private static string Metres(float value)
+    {
+        if (float.IsNaN(value) || float.IsInfinity(value)) return "none";
+        return value.ToString("0.###", CultureInfo.InvariantCulture) + "m";
+    }
+
+    // Opt-in and rate-limited: only when EnemyBar/LogFocus is on (default off), at most one line per 2 s and
+    // at most eight lines per session. Prints the nearest solid blocker and the target hit at three decimals
+    // so a real 0.00-0.05 m block cannot be mistaken for zero the way the old one-decimal line could.
+    private static void ReportScanDiagnostic()
+    {
+        try
+        {
+            if (Plugin.EnemyBarLogFocus == null || !Plugin.EnemyBarLogFocus.Value) return;
+            float now = Time.unscaledTime;
+            if (now - _scanLogAt < 2f) return;
+            if (!ScanDiagnosticBudget.TryUse(8)) return;
+            _scanLogAt = now;
+            Plugin.Instance?.Log.LogInfo($"[BAR] focus-scan;reason={Reason};hits={HitsSeen};enemyHits={EnemyHits};skippedGlass={_skippedWindowHits};blocker={Metres(_firstBlockerDistance)};blockerCollider={_firstBlockerName};target={Metres(_targetHitDistance)};targetCollider={_targetHitName}");
+        }
+        catch { }
     }
 
     // Records the accepted hit for the focus outline. The weakspot test reads the limb the collider
@@ -630,3 +756,4 @@ internal static class EnemyFocus
         return top == float.NegativeInfinity ? 0f : top;
     }
 }
+#endif

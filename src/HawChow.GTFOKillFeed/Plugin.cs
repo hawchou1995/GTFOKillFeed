@@ -20,6 +20,7 @@ public sealed class Plugin : BasePlugin
     internal static SoundConfigPlan SoundConfig;
     internal static SoundConfigBinding SoundBinding;
     internal static ConfigEntry<bool> Enabled;
+    internal static ConfigEntry<bool> HudPerformanceDiagnostics;
     internal static ConfigEntry<bool> ShowEnemyHealth;
     internal static ConfigEntry<bool> ShowDistance;
     internal static ConfigEntry<float> IconSize;
@@ -198,6 +199,9 @@ public sealed class Plugin : BasePlugin
         KillIconArmorFlyerColor = Config.Bind("KillIcon", "ArmorFlyerColor", KillIconPolicy.DefaultArmorPlateColor, "装甲飞行击杀图标下方装甲板徽记的颜色，格式 #RRGGBB 或 #RRGGBBAA。默认 #E6AB57，非法值回落默认。保存即热重载。");
         ApplyKillViewSwitches(viewConfig);
         EnemyBarFocusOutlineEnabled = Config.Bind("EnemyBar", "FocusOutlineEnabled", FocusOutlinePolicy.DefaultEnabled, "为聚焦敌人血条绘制描边：准星落在敌人背部朝外的半球时为橙色，落在弱点部位时为红色，两者同时成立时为棱彩。默认 true；关闭后不新增任何绘制。保存即热重载。");
+        HudPerformanceDiagnostics = Config.Bind("Diagnostics","HudPerformanceTiming",false,"Opt-in HUD wall-clock stages >=10ms. Maximum 31 receipts per process; disabled by default. Timing does not prove CPU/GPU attribution.");
+        HudStageTiming.Configure(HudPerformanceDiagnostics.Value,(stage,ms)=>Log?.LogInfo($"[HUDPERF] stage={stage};elapsedMs={ms:F2};wall=incl;frame={Time.frameCount}"));
+        HudPerformanceDiagnostics.SettingChanged += HudPerformanceChanged;
         InitializeConfigHotReload();
         // Explicit registration receipts (1.2.16). Il2CppInterop logs "Assembly GTFOKillFeed.dll is not
         // registered in il2cpp" from Il2CppClassPointerStore<T>..cctor for ANY type in our own assembly
@@ -221,11 +225,13 @@ public sealed class Plugin : BasePlugin
         HitMarkerHud.ApplyPatches(harmony, Log);
 
         DamageSyncLoaded = DamageSyncPresent();
+        HawCoreHealthLink.ReportSummary();
         HawCoreHealthLink.ResetLogBudget();
         HawCoreHealthLink.Attach(HawCoreHealthLink.Discover, message => Log.LogInfo(message));
+        HawCoreHostKillsLink.Attach(HawCoreHostKillsLink.Discover, e => KillTracker.OnHostKill((HostKillEvent)e), message => Log.LogInfo(message));
         KillTracker.Reset("plugin-load");
         EnemyBar.Reset();
-        Log.LogInfo($"{PluginInfo.Name} {PluginInfo.Version} loaded; local kills only; lethal weakspot is read from eLimbDamageType.Weakspot; damage-number audio=off, opacity={DamageNumberOpacity.Value:0.##}; shotgun damage numbers={ShowShotgunDamageNumbers.Value}, pellet merge={MergeShotgunPellets.Value}; weakspot number colour={DamageNumberWeakspotColor.Value}; focused-enemy health bar={EnemyBarEnabled.Value} (name={EnemyBarShowName.Value}, numbers={EnemyBarShowNumbers.Value}, anchor={EnemyBarAnchor.Value}, opacity={EnemyBarOpacity.Value:0.##}); downed teammate mark={TeammateMarkEnabled.Value} (icon={TeammateMarkIcon.Value}, custom={(string.IsNullOrWhiteSpace(TeammateMarkCustomIcon.Value) ? "<bundled>" : TeammateMarkCustomIcon.Value)}, hideDuringEMP={TeammateMarkHideDuringEmp.Value}); language={Language.Value}; preview={PreviewKey.Value}.");
+        Log.LogInfo($"{PluginInfo.Name} {PluginInfo.Version} loaded; local kills only; host-authoritative kills shared with HawCore when exposed; lethal weakspot is read from eLimbDamageType.Weakspot; damage-number audio=off, opacity={DamageNumberOpacity.Value:0.##}; shotgun damage numbers={ShowShotgunDamageNumbers.Value}, pellet merge={MergeShotgunPellets.Value}; weakspot number colour={DamageNumberWeakspotColor.Value}; focused-enemy health bar={EnemyBarEnabled.Value} (name={EnemyBarShowName.Value}, numbers={EnemyBarShowNumbers.Value}, anchor={EnemyBarAnchor.Value}, opacity={EnemyBarOpacity.Value:0.##}); downed teammate mark={TeammateMarkEnabled.Value} (icon={TeammateMarkIcon.Value}, custom={(string.IsNullOrWhiteSpace(TeammateMarkCustomIcon.Value) ? "<bundled>" : TeammateMarkCustomIcon.Value)}, hideDuringEMP={TeammateMarkHideDuringEmp.Value}); language={Language.Value}; preview={PreviewKey.Value}.");
         KillTracker.LogPatchReceipts(harmony, Log);
         Log.LogInfo($"[HITSOUND] enabled={HitSoundEnabled.Value}; style={HitSoundStyle.Value} (resolved {HitSoundPolicy.ParseStyle(HitSoundStyle.Value)}); volume={HitSoundVolume.Value:0.##}; muteVanillaIndicator={HitSoundMuteVanillaIndicator.Value}; minInterval={HitSoundMinIntervalSeconds.Value:0.###}s; embedded cues={HitSoundPolicy.ShippedCueNames}; prismaticThreshold={DamageFxPrismaticThreshold.Value:0.##}; tiers={DamageFxTiersEnabled.Value}; focusOutline={EnemyBarFocusOutlineEnabled.Value}");
         LogDamageSwitchReceipts(true);
@@ -244,9 +250,15 @@ public sealed class Plugin : BasePlugin
     // framework's own return value semantics.
     // Review R7: the corpse queue is reset here too. A hidden/kinematic pooled ragdoll (and its borrowed model
     // lease) otherwise had no recovery path at all after the plugin went away.
+    private static void HudPerformanceChanged(object sender,EventArgs args)
+        => HudStageTiming.SetEnabled(HudPerformanceDiagnostics!=null&&HudPerformanceDiagnostics.Value);
     public override bool Unload()
     {
+        if(HudPerformanceDiagnostics!=null)HudPerformanceDiagnostics.SettingChanged -= HudPerformanceChanged;
+        HudStageTiming.Configure(false,null);
+        HitMarkerHud.ShutdownNativeDeath();
         HawCoreHealthLink.Detach();
+        HawCoreHostKillsLink.Detach();
         try { HitSound.Shutdown(); }
         catch (Exception error) { Log?.LogWarning("[HITSOUND] shutdown failed: " + error.GetType().Name); }
         try { KillTracker.Reset("plugin-unload"); }
@@ -453,3 +465,4 @@ public sealed class Plugin : BasePlugin
     }
 
 }
+

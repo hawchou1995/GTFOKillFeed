@@ -71,7 +71,7 @@ internal sealed class RoundScore
         _total = KillCounterTotals.Saturate(_total, points);
     }
 
-    internal void Kill(long now)
+    internal int Kill(long now)
     {
         Start(now);
         if (_lastKill < 0 || now < _lastKill || now - _lastKill >= Window) _chain = 0;
@@ -80,6 +80,16 @@ internal sealed class RoundScore
         int award = Bonus(_chain);
         _kills = KillCounterTotals.Saturate(_kills, award);
         _total = KillCounterTotals.Saturate(_total, award);
+        return award;
+    }
+
+    // Undo the kill bonus an estimate received when the host attributes that death to another player.
+    internal void RevertKill(int award)
+    {
+        if (award <= 0) return;
+        _kills = Math.Max(0, _kills - award);
+        _total = Math.Max(0, _total - award);
+        if (_chain > 0) _chain--;
     }
 
     internal ScoreView View(long now, bool estimated)

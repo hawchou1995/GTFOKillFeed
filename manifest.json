@@ -1,10 +1,10 @@
 {
   "name": "KillFeed",
-  "version_number": "1.2.27",
-  "website_url": "https://qingju.me",
-  "description": "GTFO 本地击杀卡片、伤害数字与尸体反馈。1.2.27 区分零实例与暂时忙碌的淡出池，保留原清理截止。联机敌人血条依赖 DamageSync。",
+  "version_number": "1.2.55",
+  "website_url": "https://github.com/hawchou1995/GTFOKillFeed",
+  "description": "GTFO 命中反馈、伤害数字、敌人血条、击杀卡片与击杀计分。依赖 BepInEx 与 HawCore，主机和接收方完成握手且支持新版击杀归属时共用同一份权威判定，旧主机保留本地估算，敌人血量优先读取主机数据并在缺失时回退本地血量。",
   "dependencies": [
     "BepInEx-BepInExPack_GTFO-3.2.3",
-    "randomuserhi-DamageSync-0.0.7"
+    "HawChow-HawCore-1.0.0"
   ]
 }

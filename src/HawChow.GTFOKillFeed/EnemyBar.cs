@@ -1029,9 +1029,14 @@ internal static class EnemyBar
         catch { }
         // Task 3: prefer HawCore's Host snapshot; fall back to the local reading (DamageSyncCompat
         // when the DamageSync plugin is loaded, else LocalFallback). The local read above is unchanged.
-        HealthReading reading = HawCoreHealthLink.Read(SafeId(enemy), localHealth, localMax, localUsable, Plugin.DamageSyncLoaded);
+        HealthReading reading = HawCoreHealthLink.Read(SafeNetworkId(enemy), localHealth, localMax, localUsable, Plugin.DamageSyncLoaded);
         health = reading.Health;
         maxHealth = reading.MaxHealth;
+    }
+
+    private static long SafeNetworkId(EnemyAgent enemy)
+    {
+        try { return enemy != null ? enemy.GlobalID : 0L; } catch { return 0L; }
     }
 
     private static int SafeId(EnemyAgent enemy)

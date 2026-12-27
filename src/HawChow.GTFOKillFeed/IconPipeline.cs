@@ -114,7 +114,12 @@ internal sealed class IconPipeline
             Release(slot.Texture);
             slot = null;
         }
-        if (_done != null) DrainResults(now);
+        if (_done != null)
+        {
+            long timing=HudStageTiming.Begin();
+            try { DrainResults(now); }
+            finally { HudStageTiming.End(timing,"IconPipeline.DrainResults (inclusive)"); }
+        }
         if (_inFlight) return;
         if (string.IsNullOrWhiteSpace(path)) return;
         if (slot == null)
@@ -190,8 +195,10 @@ internal sealed class IconPipeline
             return;
         }
         object texture = null;
+        long timing=HudStageTiming.Begin();
         try { texture = _sink.Create(job.Bytes); }
         catch (Exception error) { MarkFailure(slot, now, "decode threw " + error.GetType().Name); return; }
+        finally { HudStageTiming.End(timing,"IconPipeline.texture create/decode/upload"); }
         if (texture == null)
         {
             MarkFailure(slot, now, "not a decodable PNG");

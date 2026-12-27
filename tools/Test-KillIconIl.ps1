@@ -183,9 +183,49 @@ $cardConstructors = @($cardType.Methods | Where-Object { $_.Name -eq '.ctor' })
 if ($cardConstructors.Count -ne 1) {
     Fail "KillCard must keep exactly one constructor so no path can silently drop the icon identity; found $($cardConstructors.Count)"
 }
-$ctorNames = ($cardConstructors[0].Parameters | ForEach-Object { $_.Name }) -join ','
-if ($ctorNames -notmatch 'iconToken,iconExpiresAt,source,estimated,ticket$') {
-    Fail "KillCard..ctor must keep iconToken,iconExpiresAt and carry source,estimated,ticket; found $ctorNames"
+$ctor = $cardConstructors[0]
+$expectedCtorNames = 'kind,tier,enemyName,distanceMeters,healthMax,createdAt,maxDistance,enemyDataId,flight,iconToken,iconExpiresAt,source,estimated,ticket,authorityCard'
+$ctorNames = ($ctor.Parameters | ForEach-Object { $_.Name }) -join ','
+if ($ctorNames -ne $expectedCtorNames) {
+    Fail "KillCard..ctor must keep the original parameter order and the 1.2.55 tail iconToken,iconExpiresAt,source,estimated,ticket,authorityCard; found $ctorNames"
+}
+$authorityParam = $ctor.Parameters[$ctor.Parameters.Count - 1]
+if ($authorityParam.ParameterType.FullName -ne 'System.Boolean' -or -not $authorityParam.HasDefault -or [bool]$authorityParam.Constant -ne $false) {
+    Fail "KillCard..ctor authorityCard must stay a bool defaulting to false; found $($authorityParam.ParameterType.FullName), hasDefault=$($authorityParam.HasDefault), default=$($authorityParam.Constant)"
+}
+$authorityFields = @($cardType.Fields | Where-Object { $_.Name -eq 'AuthorityCard' })
+if ($authorityFields.Count -ne 1 -or $authorityFields[0].FieldType.FullName -ne 'System.Boolean') {
+    Fail 'KillCard must carry exactly one bool AuthorityCard field'
+}
+$ctorInstructions = @($ctor.Body.Instructions)
+$authorityStoreAt = -1
+for ($instructionIndex = 0; $instructionIndex -lt $ctorInstructions.Count; $instructionIndex++) {
+    $instruction = $ctorInstructions[$instructionIndex]
+    if ($instruction.OpCode.Name -eq 'stfld' -and $instruction.Operand -is [Mono.Cecil.FieldReference] -and $instruction.Operand.Name -eq 'AuthorityCard') {
+        $authorityStoreAt = $instructionIndex
+        break
+    }
+}
+if ($authorityStoreAt -lt 2 -or
+    $ctorInstructions[$authorityStoreAt - 2].OpCode.Name -ne 'ldarg.0' -or
+    $ctorInstructions[$authorityStoreAt - 1].OpCode.Name -notmatch '^ldarg' -or
+    "$($ctorInstructions[$authorityStoreAt - 1].Operand)" -ne 'authorityCard') {
+    Fail 'KillCard..ctor must store its authorityCard argument into KillCard.AuthorityCard'
+}
+$withPresentationInstructions = @((Get-Method $cardType 'WithPresentation').Body.Instructions)
+$withNewobjAt = -1
+for ($instructionIndex = 0; $instructionIndex -lt $withPresentationInstructions.Count; $instructionIndex++) {
+    $instruction = $withPresentationInstructions[$instructionIndex]
+    if ($instruction.OpCode.Name -eq 'newobj' -and "$($instruction.Operand)" -match 'KillCard::\.ctor') {
+        $withNewobjAt = $instructionIndex
+        break
+    }
+}
+if ($withNewobjAt -lt 1 -or
+    $withPresentationInstructions[$withNewobjAt - 1].OpCode.Name -ne 'ldfld' -or
+    $withPresentationInstructions[$withNewobjAt - 1].Operand -isnot [Mono.Cecil.FieldReference] -or
+    $withPresentationInstructions[$withNewobjAt - 1].Operand.Name -ne 'AuthorityCard') {
+    Fail 'KillCard.WithPresentation must pass KillCard.AuthorityCard as the final ctor argument'
 }
 $completeInstructions = @((Get-Method $tracker 'Complete').Body.Instructions)
 # Finding 3 (FIXED in 1.2.18): the head-icon snapshot must be inside a real branch on Plugin.KillIconHeadEnabled, so
