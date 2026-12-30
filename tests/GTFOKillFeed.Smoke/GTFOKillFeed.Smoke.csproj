@@ -21,13 +21,14 @@
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\EmpBridge.cs" Link="EmpBridge.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\StaggerHitPolicy.cs" Link="StaggerHitPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\DamageNumberPaint.cs" Link="DamageNumberPaint.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\IconPipeline.cs" Link="IconPipeline.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\HudPerfPolicy.cs" Link="HudPerfPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\CardPresentation.cs" Link="CardPresentation.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\GearIconPolicy.cs" Link="GearIconPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\CorpseFadePolicy.cs" Link="CorpseFadePolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\CorpseFadeRetry.cs" Link="CorpseFadeRetry.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\KillCounterPolicy.cs" Link="KillCounterPolicy.cs" />
-    <Compile Include="../../src/HawChow.GTFOKillFeed/RoundScore.cs" Link="RoundScore.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\RoundScore.cs" Link="RoundScore.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\KillCounterAnchorPolicy.cs" Link="KillCounterAnchorPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\HitSoundPolicy.cs" Link="HitSoundPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\DamageFxPolicy.cs" Link="DamageFxPolicy.cs" />
@@ -35,6 +36,7 @@
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\FocusRayPolicy.cs" Link="FocusRayPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\HitMarkerPolicy.cs" Link="HitMarkerPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\NativeDeathVisualPolicy.cs" Link="NativeDeathVisualPolicy.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\KillIconPolicy.cs" Link="KillIconPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\KillIconQueue.cs" Link="KillIconQueue.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\CorpseSwitches.cs" Link="CorpseSwitches.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\KillViewPolicy.cs" Link="KillViewPolicy.cs" />
@@ -48,9 +50,11 @@
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\HawCoreHealth.cs" Link="HawCoreHealth.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\HostKillAttribution.cs" Link="HostKillAttribution.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\HawCoreHostKills.cs" Link="HawCoreHostKills.cs" />
+    <EmbeddedResource Include="..\..\src\KillFeed.EnemyNames.defaults.json" LogicalName="KillFeed.EnemyNames.defaults.json" />
     <!-- The shipped marker set is asserted pixel for pixel, so the test assembly embeds the same files. -->
     <EmbeddedResource Include="..\..\BepInEx\plugins\GTFOKillFeed\Assets\icons\hitmark-*.png" LogicalName="KillFeed.Icons.%(Filename)%(Extension)" />
     <!-- The shipped cue set is asserted byte for byte, so the test assembly embeds the same files. -->
     <EmbeddedResource Include="..\..\src\KillFeed.Audio.*.wav" LogicalName="%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>
+

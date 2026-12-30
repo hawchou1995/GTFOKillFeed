@@ -73,3 +73,10 @@ so it proves the shipped decisions, not Unity's actual scan/collider results. Th
 was also run against two mutated copies of the built DLL (renamed `RescanDue` and
 `NoteRegistryRebuilt`) and failed both times, which is the negative control for the new
 assertions.
+
+1.2.60: `GTFOKillFeed.Smoke` (2498 assertions) and the new `GTFOKillFeed.SharedScores` (35 checks)
+are the primary suites. Source-reading tests resolve `src/HawChow.GTFOKillFeed` through
+`tests/GTFOKillFeed.Smoke/SourceLayout.cs`, so they run in the public layout and in the author
+layout alike; `GTFOKillFeed.ConfigSmoke`, `GTFOKillFeed.HudReplay`, `KillFeed.Tests` and
+`KillFeed.IlGuard` were updated to the 1.2.60 sources (new linked files, the `ScoreBoard`
+snapshot read by `KillCounterHud`, and the 1.2.60 `HitMarkerHud.Submit` overload pair).

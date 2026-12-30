@@ -74,6 +74,120 @@ internal static class HawCoreHealthTests
         check(!barSource.Contains("HawCoreHealthLink.Read(SafeId(enemy)"),
             "EnemyBar.ReadHealth must pass cross-end network GlobalID, not local Unity instance id");
         check(barSource.Contains("GlobalID"), "EnemyBar health query uses EnemyAgent.GlobalID");
+        // 1.2.57: the original five-argument entry point stays binary compatible for compiled callers
+        // and reflection; the role-aware path is a differently named method so no overload ambiguity
+        // exists, and EnemyBar calls it with the live local role.
+        var readMethods = new List<MethodInfo>();
+        foreach (var m in typeof(HawCoreHealthLink).GetMethods(BindingFlags.Public | BindingFlags.Static))
+        {
+            if (m.Name == "Read" || m.Name == "ReadWithRole") readMethods.Add(m);
+        }
+        MethodInfo legacyRead = readMethods.Find(m => m.Name == "Read");
+        MethodInfo roleRead = readMethods.Find(m => m.Name == "ReadWithRole");
+        check(readMethods.FindAll(m => m.Name == "Read").Count == 1
+            && legacyRead != null && legacyRead.ReturnType == typeof(HealthReading)
+            && legacyRead.GetParameters().Length == 5
+            && legacyRead.GetParameters()[0].ParameterType == typeof(long)
+            && legacyRead.GetParameters()[1].ParameterType == typeof(float)
+            && legacyRead.GetParameters()[2].ParameterType == typeof(float)
+            && legacyRead.GetParameters()[3].ParameterType == typeof(bool)
+            && legacyRead.GetParameters()[4].ParameterType == typeof(bool),
+            "1.2.57: original public static Read(long, float, float, bool, bool) stays unchanged for compiled callers and reflection");
+        check(roleRead != null && roleRead.ReturnType == typeof(HealthReading)
+            && roleRead.GetParameters().Length == 6
+            && roleRead.GetParameters()[5].ParameterType == typeof(bool),
+            "1.2.57: role-aware selection is exposed as a distinct ReadWithRole method");
+        string readHealth = ReadHealthSource(barSource);
+        check(readHealth.Contains("SNetwork.SNet.IsMaster")
+            && readHealth.Contains("HawCoreHealthLink.ReadWithRole(SafeNetworkId(enemy), localHealth, localMax, localUsable, Plugin.DamageSyncLoaded, localHost)"),
+            "1.2.57: EnemyBar.ReadHealth reads the live local host role and passes it into ReadWithRole");
+        var roleLogs = new List<string>();
+        var roleCore = new RecordingCore();
+        HawCoreHealthLink.ResetLogBudget();
+        HawCoreHealthLink.Attach(() => roleCore, roleLogs.Add);
+        roleLogs.Clear();
+        object legacyBoxed = legacyRead.Invoke(null, new object[] { 732L, 40f, 100f, true, false });
+        check(legacyBoxed is HealthReading legacyClient
+            && legacyClient.Origin == HealthOrigin.Host && legacyClient.Health == 80f && roleCore.Calls == 1,
+            "1.2.57: original Read still serves the client Host snapshot through reflection");
+        roleCore.Calls = 0;
+        roleLogs.Clear();
+        HealthReading native = HawCoreHealthLink.ReadWithRole(732, 40f, 100f, true, false, true);
+        check(native.Origin == HealthOrigin.LocalFallback && native.Health == 40f && native.MaxHealth == 100f
+            && !native.Stale && roleCore.Calls == 0,
+            "1.2.57: host native health bypasses the client Host snapshot query");
+        check(!roleLogs.Exists(l => l.Contains("host-missing"))
+            && roleLogs.Exists(l => l.Contains("health-source=local-host;source=local-native")),
+            "1.2.57: host native health logs its own receipt instead of host-missing");
+        HealthReading nativeCompat = HawCoreHealthLink.ReadWithRole(732, 40f, 100f, true, true, true);
+        check(nativeCompat.Origin == HealthOrigin.DamageSyncCompat && nativeCompat.Health == 40f && roleCore.Calls == 0,
+            "1.2.57: host native health keeps the DamageSyncCompat label without querying");
+        HealthReading nativeDead = HawCoreHealthLink.ReadWithRole(732, 0f, 100f, true, false, true);
+        check(nativeDead.Health == 0f && nativeDead.MaxHealth == 100f && !nativeDead.Stale
+            && nativeDead.Origin == HealthOrigin.LocalFallback && roleCore.Calls == 0,
+            "1.2.57: host native death (0 health) is adopted as-is");
+        HealthReading asClient = HawCoreHealthLink.ReadWithRole(732, 40f, 100f, true, false, false);
+        check(asClient.Origin == HealthOrigin.Host && asClient.Health == 80f && roleCore.Calls == 1,
+            "1.2.57: client role still prefers the HawCore Host snapshot");
+        HealthReading backToHost = HawCoreHealthLink.ReadWithRole(732, 40f, 100f, true, false, true);
+        check(backToHost.Origin == HealthOrigin.LocalFallback && backToHost.Health == 40f && roleCore.Calls == 1,
+            "1.2.57: a later host role is honoured again without a latched client role");
+        // 1.2.57: localUsable=true is not enough on the role-aware path; the numbers themselves must be
+        // finite with health >= 0 and max > 0. Invalid values never bypass the query and never become
+        // a trusted local reading.
+        roleLogs.Clear();
+        HealthReading hostNegative = HawCoreHealthLink.ReadWithRole(732, -5f, 100f, true, false, true);
+        check(roleCore.Calls == 2 && hostNegative.Origin == HealthOrigin.Host && !hostNegative.Stale,
+            "1.2.57: negative host health does not bypass the client query path");
+        HealthReading hostNaN = HawCoreHealthLink.ReadWithRole(732, float.NaN, 100f, true, false, true);
+        check(roleCore.Calls == 3 && hostNaN.Origin == HealthOrigin.Host,
+            "1.2.57: NaN host health does not bypass the client query path");
+        HealthReading hostInfMax = HawCoreHealthLink.ReadWithRole(732, 40f, float.PositiveInfinity, true, false, true);
+        check(roleCore.Calls == 4 && hostInfMax.Origin == HealthOrigin.Host,
+            "1.2.57: infinite host max health does not bypass the client query path");
+        HealthReading hostMissingNum = HawCoreHealthLink.ReadWithRole(732, 40f, 100f, false, false, true);
+        check(roleCore.Calls == 5 && hostMissingNum.Origin == HealthOrigin.Host,
+            "1.2.57: a caller-declared unusable host reading does not bypass the client query path");
+        HawCoreHealthLink.Attach(() => new FakeCore(), roleLogs.Add);
+        roleLogs.Clear();
+        HealthReading staleNegative = HawCoreHealthLink.ReadWithRole(732, -5f, 100f, true, false, true);
+        check(staleNegative.Origin == HealthOrigin.LocalFallback && staleNegative.Stale
+            && roleLogs.Exists(l => l.Contains("host-missing")),
+            "1.2.57: negative native health without a ready snapshot degrades as stale, never trusted");
+        HealthReading staleNaN = HawCoreHealthLink.ReadWithRole(732, float.NaN, 100f, true, true, true);
+        check(staleNaN.Origin == HealthOrigin.LocalFallback && staleNaN.Stale && staleNaN.MaxHealth == 100f,
+            "1.2.57: NaN native health is never labelled trusted or DamageSyncCompat");
+        HealthReading staleInfMax = HawCoreHealthLink.ReadWithRole(732, 40f, float.PositiveInfinity, true, false, true);
+        check(staleInfMax.Origin == HealthOrigin.LocalFallback && staleInfMax.Stale,
+            "1.2.57: infinite native max health is never trusted");
+        HealthReading staleNaNMax = HawCoreHealthLink.ReadWithRole(732, 40f, float.NaN, true, false, true);
+        check(staleNaNMax.Origin == HealthOrigin.LocalFallback && staleNaNMax.Stale,
+            "1.2.57: NaN native max health is never trusted");
+        HealthReading staleDeclaredUnusable = HawCoreHealthLink.ReadWithRole(732, 40f, 100f, false, false, true);
+        check(staleDeclaredUnusable.Origin == HealthOrigin.LocalFallback && staleDeclaredUnusable.Stale,
+            "1.2.57: a caller-declared unusable local reading stays an untrusted fallback");
+        HealthReading deadZero = HawCoreHealthLink.ReadWithRole(732, 0f, 20f, true, false, true);
+        check(deadZero.Health == 0f && deadZero.MaxHealth == 20f && !deadZero.Stale
+            && deadZero.Origin == HealthOrigin.LocalFallback,
+            "1.2.57: zero-health death with no ready snapshot is still a valid trusted native reading");
+        roleLogs.Clear();
+        HealthReading hostNoId = HawCoreHealthLink.ReadWithRole(0, 41f, 100f, true, false, true);
+        check(hostNoId.Origin == HealthOrigin.LocalFallback && hostNoId.Health == 41f && !hostNoId.Stale
+            && roleLogs.Exists(l => l.Contains("invalid-id")),
+            "1.2.57: invalid monster id keeps the invalid-id fallback on host too");
+        roleLogs.Clear();
+        HawCoreHealthLink.ResetLogBudget();
+        HealthReading hostUnusable = HawCoreHealthLink.ReadWithRole(732, 0f, 0f, false, false, true);
+        check(hostUnusable.Stale && hostUnusable.Origin == HealthOrigin.LocalFallback
+            && roleLogs.Exists(l => l.Contains("host-missing")),
+            "1.2.57: host with an unusable local reading keeps the real host-missing degradation");
+        HawCoreHealthLink.ResetLogBudget();
+        roleLogs.Clear();
+        HealthReading clientAbsent = HawCoreHealthLink.ReadWithRole(732, 40f, 100f, true, false, false);
+        check(clientAbsent.Origin == HealthOrigin.LocalFallback && clientAbsent.Health == 40f
+            && roleLogs.Exists(l => l.Contains("host-missing")),
+            "1.2.57: client without a ready Host snapshot still reports host-missing");
+        HawCoreHealthLink.Detach();
 
         BuildHawCoreProbeTypes(out Type reloadPluginType, out Type reloadConsumerType);
         PublishDynamicHawCore(reloadPluginType, reloadConsumerType, 73f, 120f);
@@ -100,11 +214,19 @@ internal static class HawCoreHealthTests
 
     private static string ReadEnemyBarSource()
     {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "GTFOKillFeed.csproj"))) dir = dir.Parent;
+        var dir = SourceLayout.SourceDir();
         if (dir == null) throw new InvalidOperationException("EnemyBar source root missing");
         return File.ReadAllText(Path.Combine(dir.FullName, "EnemyBar.cs"));
     }
+
+    private static string ReadHealthSource(string barSource)
+    {
+        int start = barSource.IndexOf("private static void ReadHealth(", StringComparison.Ordinal);
+        if (start < 0) return string.Empty;
+        int end = barSource.IndexOf("private static long SafeNetworkId(", start, StringComparison.Ordinal);
+        return end > start ? barSource.Substring(start, end - start) : barSource.Substring(start);
+    }
+
 
 
     private static void BuildHawCoreProbeTypes(out Type pluginType, out Type consumerType)

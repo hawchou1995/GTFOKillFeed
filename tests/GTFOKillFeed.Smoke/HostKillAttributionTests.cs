@@ -430,8 +430,7 @@ internal static class HostKillAttributionTests
             "1.2.55: 1000 host-kill refreshes never re-scan assemblies for an absent HawCore consumer");
         detach.Invoke(null, null);
         // ---- 17. Verified lifecycle wiring for Setup-late GlobalID and shared host accounting ----
-        DirectoryInfo sourceRoot = new DirectoryInfo(AppContext.BaseDirectory);
-        while (sourceRoot != null && !File.Exists(Path.Combine(sourceRoot.FullName, "GTFOKillFeed.csproj"))) sourceRoot = sourceRoot.Parent;
+        DirectoryInfo sourceRoot = SourceLayout.SourceDir();
         assert(sourceRoot != null, "1.2.55: production source root is available for lifecycle wiring assertions");
         if (sourceRoot != null)
         {

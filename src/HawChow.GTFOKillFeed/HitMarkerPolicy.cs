@@ -22,6 +22,16 @@ internal enum HitMarkerAction
     Merged = 3,
 }
 
+// 1.2.59: three-way projection verdict. Invalid is a genuine failure (camera/exception/non-finite/screen),
+// Offscreen is a finite camera result outside the screen or behind the near plane; only a proven local
+// sentry may block the vanilla indicator on an explicit Offscreen projection.
+internal enum ProjectionVerdict
+{
+    Invalid = 0,
+    Offscreen = 1,
+    OnScreen = 2,
+}
+
 // Pure policy for the world-anchored BFV hit/kill lines: kind mapping, per-kind lifetime and size,
 // projection gating, the local-damage ticket window and the queue merge rules. No UnityEngine reference -
 // the Smoke project compiles this file on its own, so every rule below is asserted without the game.
@@ -148,14 +158,18 @@ internal static class HitMarkerPolicy
 
     // Projection gate shared by the "can we replace this event" decision and the per-frame draw: the point
     // must be in front of the camera (z past the near plane) and inside the screen with a small margin.
-    internal static bool IsProjectable(float z, float x, float y, float screenWidth, float screenHeight, float margin)
+    internal static ProjectionVerdict ClassifyProjection(float z, float x, float y, float screenWidth, float screenHeight, float margin)
     {
-        if (!IsFinite(z) || !IsFinite(x) || !IsFinite(y)) return false;
-        if (!IsFinite(screenWidth) || !IsFinite(screenHeight) || screenWidth <= 0f || screenHeight <= 0f) return false;
+        if (!IsFinite(z) || !IsFinite(x) || !IsFinite(y)) return ProjectionVerdict.Invalid;
+        if (!IsFinite(screenWidth) || !IsFinite(screenHeight) || screenWidth <= 0f || screenHeight <= 0f) return ProjectionVerdict.Invalid;
         if (margin < 0f || float.IsNaN(margin)) margin = 0f;
-        if (z <= 0.05f) return false;
-        return x >= -margin && x <= screenWidth + margin && y >= -margin && y <= screenHeight + margin;
+        if (z <= 0.05f) return ProjectionVerdict.Offscreen;
+        bool inside = x >= -margin && x <= screenWidth + margin && y >= -margin && y <= screenHeight + margin;
+        return inside ? ProjectionVerdict.OnScreen : ProjectionVerdict.Offscreen;
     }
+
+    internal static bool IsProjectable(float z, float x, float y, float screenWidth, float screenHeight, float margin)
+        => ClassifyProjection(z, x, y, screenWidth, screenHeight, margin) == ProjectionVerdict.OnScreen;
 
     internal static bool IsFinite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
 
@@ -213,6 +227,47 @@ internal static class HitMarkerPolicy
         if (incoming == HitMarkerKind.Kill && existing != HitMarkerKind.Kill) return HitMarkerAction.Upgraded;
         return HitMarkerAction.Merged;
     }
+
+    // 1.2.58: the native hit indicator is gated by sourceAgent.IsLocallyOwned (true for the local player's
+    // LocalPlayerAgent, false for remote PlayerAgents and non-player agents). The marker scope follows that
+    // exact gate; root.LocalSource (score/card/sound attribution) is NOT widened.
+    internal static bool ImpactIsLocal(bool rootLocal, bool playerAgent, bool locallyOwned)
+        => rootLocal || (playerAgent && locallyOwned);
+}
+
+// 1.2.58: identity-free fallback reasons for the native hit/kill indicators we deliberately keep. Bounded per
+// level (first two of each reason, at most 32 total) so real play can tell projection/armor/icon reasons apart.
+internal enum HitMarkerFallbackReason { Disabled = 0, Friendly, NoArmorScope, Channel, Icon, Projection, Queue, Exception, Hud, Max }
+internal sealed class HitMarkerFallbackBudget
+{
+    private readonly byte[] _perReason = new byte[(int)HitMarkerFallbackReason.Max];
+    private int _total;
+    internal bool TryTake(HitMarkerFallbackReason reason)
+    {
+        int i = (int)reason;
+        if (i < 0 || i >= _perReason.Length || _total >= 32 || _perReason[i] >= 2) return false;
+        _perReason[i]++;
+        _total++;
+        return true;
+    }
+    internal void Reset() { Array.Clear(_perReason, 0, _perReason.Length); _total = 0; }
+}
+
+// 1.2.59: sentry-only diagnostics have their own bounded budget, so ordinary gun/unknown fallback lines can
+// never exhaust the receipts of proven local sentry events (and the reverse).
+internal sealed class SentryMarkerBudget
+{
+    private readonly byte[] _perReason = new byte[(int)SentryMarkerReason.Max];
+    private int _total;
+    internal bool TryTake(SentryMarkerReason reason)
+    {
+        int i = (int)reason;
+        if (i < 0 || i >= _perReason.Length || _total >= 32 || _perReason[i] >= 2) return false;
+        _perReason[i]++;
+        _total++;
+        return true;
+    }
+    internal void Reset() { Array.Clear(_perReason, 0, _perReason.Length); _total = 0; }
 }
 
 // One line of a marker, in 1080p centre-relative pixels. The renderer scales by (size / 64) and by the

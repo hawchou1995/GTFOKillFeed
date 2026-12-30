@@ -419,6 +419,8 @@ internal static class Program
         HitSoundAssetTests.Run(Check);
         HitMarkerAssetTests.Run(Check);
         HitMarkerScopeTests.Run(Check);
+        SentryMarkerTests.Run(Check);
+        InjectionSafetyTests.Run(Check);
         KillIconTests.Run(Check);
         KillIconFreezeTests.Run(Check);
         KillCardExpiryTests.Run(Check);

@@ -124,11 +124,11 @@ internal static class KillCounterHud
                 _style.fontSize = (int)KillCounterPolicy.Font;
                 _fallbackStyle = new GUIStyle(_style) { alignment = TextAnchor.MiddleCenter, fontSize = (int)KillCounterPolicy.Font };
             }
-            ScoreView score = KillTracker.Counters.Score(Environment.TickCount64);
-            int scoreStamp = score.Estimated ? ~score.Total : score.Total;
+            ScoreBoard board = KillTracker.Scores();
+            int scoreStamp = board.TotalEstimated ? ~board.Total : board.Total;
             if (_scoreStamp != scoreStamp || _scoreWidth == 0f)
             {
-                ScoreContent.text = score.Counter;
+                ScoreContent.text = board.Counter;
                 _scoreWidth = _style.CalcSize(ScoreContent).x + 3f;
                 _scoreStamp = scoreStamp;
             }
@@ -136,7 +136,7 @@ internal static class KillCounterHud
             float width = scoreWidth + KillCounterPolicy.GroupGap * 3f;
             for (int i = 0; i < 3; i++)
             {
-                int count = KillTracker.Counters.Get(Tiers[i], out bool estimated);
+                int count = board.Count((int)Tiers[i], out bool estimated);
                 int stamp = estimated ? -count : count;
                 if (LastCounts[i] != stamp)
                 {

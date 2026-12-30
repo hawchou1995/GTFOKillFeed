@@ -28,6 +28,7 @@
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\DamageFxPolicy.cs" Link="DamageFxPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\FocusOutlinePolicy.cs" Link="FocusOutlinePolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\HitMarkerPolicy.cs" Link="HitMarkerPolicy.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\HitMarkerScopes.cs" Link="HitMarkerScopes.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\KillIconPolicy.cs" Link="KillIconPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\CorpseSwitches.cs" Link="CorpseSwitches.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\KillViewPolicy.cs" Link="KillViewPolicy.cs" />

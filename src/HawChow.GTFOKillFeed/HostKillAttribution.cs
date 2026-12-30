@@ -58,6 +58,31 @@ internal readonly struct HostKillVerdict
     }
 }
 
+// 1.2.56: a host-authoritative local melee kill carries cause=Melee but no weapon identity. It can be
+// resolved only from the local player's own GearMelee slot (or the hit snapshot an estimate already
+// captured), never from the currently held weapon; other causes and other players stay Unknown.
+internal static class HostKillMeleeSource
+{
+    internal const byte CauseMelee = 2; // HawCore HostKillWire.CauseMelee
+    internal static bool ShouldResolve(byte cause, bool localKill, GearOrigin replacedOrigin)
+        => localKill && cause == CauseMelee
+           && (replacedOrigin == GearOrigin.Unknown || replacedOrigin == GearOrigin.Melee);
+    internal static GearCredit Choose(GearCredit replaced, GearCredit slot)
+    {
+        if (replaced.Origin != GearOrigin.Unknown && replaced.Origin != GearOrigin.Melee) return replaced;
+        bool replacedMelee = replaced.Origin == GearOrigin.Melee;
+        if (replacedMelee && replaced.IconKey != null) return replaced;
+        if (slot.Origin != GearOrigin.Melee || slot.IconKey == null) return replacedMelee ? replaced : default;
+        if (!replacedMelee) return slot;
+        if (string.IsNullOrEmpty(replaced.Name)) return slot;
+        if (!string.Equals(replaced.Name, slot.Name, StringComparison.Ordinal)) return replaced;
+        return replaced.WithIdentity(slot.GearChecksum, slot.IconPath);
+    }
+    // Same-backpack range fallback: a readable item checksum wins, otherwise GearIDRange may fill it.
+    internal static uint PreferChecksum(uint itemChecksum, uint rangeChecksum)
+        => itemChecksum != 0u ? itemChecksum : rangeChecksum;
+}
+
 // 1.2.55: shared HawCore host-kill attribution on the KillFeed side.
 // Every event arriving here was already validated by HawCore: the active host's own capture
 // (remote=false, HostKillCaptureActive=true) or a network kill event accepted by that host

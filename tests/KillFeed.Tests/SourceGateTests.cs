@@ -295,8 +295,8 @@ internal static class SourceGateTests
 		Harness.Check("gate.master.marker-gated", plugin.Contains("HitMarkerPolicy.ChannelEnabled(MasterEnabled && enabled, channel)"));
 		Harness.Check("gate.master.with-master", sound.Contains("internal SoundSettings WithMaster(bool master)") && sound.Contains("internal readonly bool MasterGate;"));
 		Harness.Check("gate.master.vanilla-indicator-not-muted", soundEntry.Contains("if (!Plugin.MasterEnabled) return true;"));
-		Harness.Check("gate.master.hitmarker-gated", marker.Contains("Plugin.MasterEnabled && (Plugin.HitMarkerEnabled == null || Plugin.HitMarkerEnabled.Value)")
-			&& marker.Contains("if (!Enabled()) return true;"));
+		Harness.Check("gate.master.hitmarker-gated", marker.Contains("_runtimeActive && Plugin.MasterEnabled && (Plugin.HitMarkerEnabled == null || Plugin.HitMarkerEnabled.Value)")
+			&& marker.Contains("if (!Enabled()) { if (sentryLocal)"));
 		Harness.Check("gate.master.tracker-gated", tracker.Contains("if (!Plugin.MasterEnabled) return null;")
 			&& tracker.Contains("if (!Plugin.MasterEnabled) return false;"));
 		Harness.Check("gate.master.hud-reset", hud.Contains("KillTracker.Reset(\"master-disabled\")") && hud.Contains("EnemyBar.Reset();")
@@ -324,6 +324,7 @@ internal static class SourceGateTests
 	private static void FirstBarPaintPrepared()
 	{
 		string bar = Read("EnemyBar.cs");
+		string layout = Read("EnemyBar.Layout.cs");
 		string hud = Read("KillHud.cs");
 		Harness.Check("gate.enemybar.style-split-off-first-paint",
 			bar.Contains("internal static void PrepareNextStyle()")
@@ -334,8 +335,10 @@ internal static class SourceGateTests
 		Harness.Check("gate.enemybar.active-target-fallback",
 			bar.Contains("            EnsureStyles();\n            Color border = ConfigColor("));
 		Harness.Check("gate.enemybar.style-invalidation",
-			bar.Contains("private static void InvalidateStyles()")
-			&& bar.Contains("_nameStyle = _weakspotStyle = _numbersStyle = _staggerStyle = null;")
+			layout.Contains("private static void InvalidateStyles()")
+			&& layout.Contains("_nameStyle = _weakspotStyle = _numbersStyle = _staggerStyle = null;")
+			&& layout.Contains("_styleEpoch++;")
+			&& layout.Contains("InvalidateLayoutCache();")
 			&& bar.Contains("                InvalidateStyles();\n                Drop();"));
 		Harness.Check("gate.enemybar.not-same-frame-as-card",
 			hud.Contains("bool cardStyleWork = _styleStep < 4;")

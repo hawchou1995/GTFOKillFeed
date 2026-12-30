@@ -193,7 +193,7 @@ internal static class Program
 		Require(noneComparison, "AcceptsSubmission compares the kind parameter against HitMarkerKind.None before accepting");
 		Require(trueReturns == 1 && falseReturns == 1, "AcceptsSubmission has exactly one accepting and one rejecting return");
 		TypeDefinition hud = Type(module, "HawChow.GTFOKillFeed.HitMarkerHud");
-		MethodDefinition submit = Method(hud, "Submit");
+		MethodDefinition submit = Overload(hud, "Submit", 5);
 		int gate = IndexOfCall(submit, "HawChow.GTFOKillFeed.HitMarkerPolicy", "AcceptsSubmission");
 		Require(gate >= 0, "HitMarkerHud.Submit calls HitMarkerPolicy.AcceptsSubmission");
 		Require(CountCalls(submit, "HawChow.GTFOKillFeed.HitMarkerPolicy", "AcceptsSubmission") == 1, "Submit calls the submission gate exactly once");
@@ -201,16 +201,16 @@ internal static class Program
 		int resolve = IndexOfCall(submit, "HawChow.GTFOKillFeed.HitMarkerHud", "Resolve");
 		Require(project > gate, "Submit projects only after the None/channel gate");
 		Require(resolve > gate, "Submit resolves the queue only after the None/channel gate");
-		if (submit != null && gate >= 0 && gate + 3 < submit.Body.Instructions.Count)
+		if (submit != null && gate >= 0 && gate + 2 < submit.Body.Instructions.Count)
 		{
-			Instruction branch = submit.Body.Instructions[gate + 1];
-			Instruction rejected = submit.Body.Instructions[gate + 2];
-			Instruction ret = submit.Body.Instructions[gate + 3];
+			IList<Instruction> body = submit.Body.Instructions;
+			Instruction branch = body[gate + 1];
 			bool conditional = branch.OpCode == OpCodes.Brtrue || branch.OpCode == OpCodes.Brtrue_S;
 			Require(conditional, "Submit branches on the accepted flag");
-			Require(rejected.OpCode == OpCodes.Ldc_I4_0 && ret.OpCode == OpCodes.Ret, "Submit's rejected path returns false immediately (ldc.i4.0; ret) before any work");
-			int targetIndex = (conditional && branch.Operand is Instruction destination) ? submit.Body.Instructions.IndexOf(destination) : -1;
-			Require(targetIndex > gate, "Submit continues past the gate only when it accepts the submission");
+			int targetIndex = (conditional && branch.Operand is Instruction destination) ? body.IndexOf(destination) : -1;
+			Require(targetIndex > gate + 1, "Submit continues past the gate only when it accepts the submission");
+			Require(targetIndex >= 2 && body[targetIndex - 1].OpCode == OpCodes.Ret && body[targetIndex - 2].OpCode == OpCodes.Ldc_I4_0,
+				"Submit's rejected path returns false (ldc.i4.0; ret) before any projection or queue work");
 		}
 		else
 		{
@@ -287,6 +287,14 @@ internal static class Program
 		Require(method != null, type.FullName + "." + name + " exists");
 		return method;
 	}
+
+	private static MethodDefinition Overload(TypeDefinition type, string name, int parameterCount)
+	{
+		MethodDefinition method = type.Methods.FirstOrDefault((MethodDefinition m) => m.Name == name && m.Parameters.Count == parameterCount);
+		Require(method != null, type.FullName + "." + name + "/" + parameterCount + " exists");
+		return method;
+	}
+
 
 	private static int IndexOfCall(MethodDefinition method, string type, string name)
 	{

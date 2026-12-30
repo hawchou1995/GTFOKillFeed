@@ -22,6 +22,7 @@
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\CorpseSwitches.cs" Link="prod\CorpseSwitches.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\HitSoundPolicy.cs" Link="prod\HitSoundPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\HitMarkerPolicy.cs" Link="prod\HitMarkerPolicy.cs" />
+    <Compile Include="..\..\src\HawChow.GTFOKillFeed\HitMarkerScopes.cs" Link="prod\HitMarkerScopes.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\FeedbackPolicy.cs" Link="prod\FeedbackPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\KillPolicy.cs" Link="prod\KillPolicy.cs" />
     <Compile Include="..\..\src\HawChow.GTFOKillFeed\GearNameText.cs" Link="prod\GearNameText.cs" />

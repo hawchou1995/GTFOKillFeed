@@ -253,15 +253,11 @@ internal static class KillViewPolicy
 
 	internal const string KeyHeadEnabled = "HeadEnabled";
 
-	internal const string KeyHeadOpacity = "Opacity";
-
 	internal const string KeyLegacyDisplay = "Display";
 
 	internal const string KeyViewMode = "ViewMode";
 
 	internal const string ModeExplicit = "Explicit";
-
-	internal const string ModeLegacyPrefix = "Legacy:";
 
 	internal const int MaxAvoidanceIterations = 4;
 

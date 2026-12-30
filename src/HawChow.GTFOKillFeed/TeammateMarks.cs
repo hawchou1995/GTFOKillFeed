@@ -156,29 +156,32 @@ internal static class TeammateMarks
         if (!_inLevel || Ledger.Count == 0) return;
         if (Plugin.Enabled == null || !Plugin.Enabled.Value) return;
         if (Plugin.TeammateMarkEnabled == null || !Plugin.TeammateMarkEnabled.Value) return;
+        bool hideDuringEmp = Plugin.TeammateMarkHideDuringEmp != null && Plugin.TeammateMarkHideDuringEmp.Value;
+        // EMP suppression is settled before the camera or any per-mark work: a hidden frame does none of it.
+        if (TeammateMarkPolicy.ShouldHideForEmp(hideDuringEmp, EmpBridge.Available, EmpBridge.IsEmped)) return;
         Camera camera;
         try { camera = CameraManager.GetCurrentCamera(); }
         catch (Exception error) { Warn(error); return; }
         if (camera == null) return;
 
+        int screenWidth = Screen.width, screenHeight = Screen.height;
+        float resolution = BarPolicy.ResolutionScale(screenHeight);
+        float clearance = FeedbackPolicy.Clamp(Float(Plugin.TeammateMarkHeadClearance, TeammateMarkPolicy.DefaultHeadClearance), 0f, 2f, TeammateMarkPolicy.DefaultHeadClearance);
+        float refDistance = Float(Plugin.TeammateMarkRefDistance, TeammateMarkPolicy.DefaultRefDistance);
+        float minPixels = Float(Plugin.TeammateMarkMinPixels, TeammateMarkPolicy.DefaultMinPixels);
+        float maxPixels = Float(Plugin.TeammateMarkMaxPixels, TeammateMarkPolicy.DefaultMaxPixels);
+        float maxDistance = Float(Plugin.TeammateMarkMaxDistance, TeammateMarkPolicy.DefaultMaxDistance);
+        TeammateMarkIcon icon = TeammateMarkPolicy.ParseIcon(Plugin.TeammateMarkIcon != null ? Plugin.TeammateMarkIcon.Value : null);
+        Texture2D texture = CurrentTexture();
+        string glyph = TeammateMarkPolicy.IconGlyph(icon);
+        // One local transform read per frame, shared by every mark's distance; an unreadable local keeps NaN.
+        Vector3 localPosition = default;
+        bool haveLocal = false;
+        if (_local != null) { try { localPosition = _local.transform.position; haveLocal = true; } catch { } }
+
         Color previous = GUI.color;
         try
         {
-            float now = Time.unscaledTime;
-            float resolution = BarPolicy.ResolutionScale(Screen.height);
-            bool hideDuringEmp = Plugin.TeammateMarkHideDuringEmp != null && Plugin.TeammateMarkHideDuringEmp.Value;
-            bool empSuppressed = TeammateMarkPolicy.ShouldHideForEmp(hideDuringEmp, EmpBridge.Available, EmpBridge.IsEmped);
-            if (empSuppressed) return;
-
-            float clearance = FeedbackPolicy.Clamp(Float(Plugin.TeammateMarkHeadClearance, TeammateMarkPolicy.DefaultHeadClearance), 0f, 2f, TeammateMarkPolicy.DefaultHeadClearance);
-            float refDistance = Float(Plugin.TeammateMarkRefDistance, TeammateMarkPolicy.DefaultRefDistance);
-            float minPixels = Float(Plugin.TeammateMarkMinPixels, TeammateMarkPolicy.DefaultMinPixels);
-            float maxPixels = Float(Plugin.TeammateMarkMaxPixels, TeammateMarkPolicy.DefaultMaxPixels);
-            float maxDistance = Float(Plugin.TeammateMarkMaxDistance, TeammateMarkPolicy.DefaultMaxDistance);
-            TeammateMarkIcon icon = TeammateMarkPolicy.ParseIcon(Plugin.TeammateMarkIcon != null ? Plugin.TeammateMarkIcon.Value : null);
-            Texture2D texture = CurrentTexture();
-            string glyph = TeammateMarkPolicy.IconGlyph(icon);
-
             foreach (var entry in Ledger.Values)
             {
                 // m_isRevived is NOT a proven "stop drawing" signal (see ReadState), so a teammate
@@ -191,13 +194,13 @@ internal static class TeammateMarks
                 catch (Exception error) { Warn(error); continue; }
                 if (screen.z <= 0.1f) continue;
                 float x = screen.x;
-                float y = Screen.height - screen.y;
-                if (!TeammateMarkPolicy.OnScreen(x, y, Screen.width, Screen.height, ScreenMargin * resolution)) continue;
-                float distance = DistanceTo(world);
+                float y = screenHeight - screen.y;
+                if (!TeammateMarkPolicy.OnScreen(x, y, screenWidth, screenHeight, ScreenMargin * resolution)) continue;
+                float distance = haveLocal ? Vector3.Distance(localPosition, world) : float.NaN;
                 if (!TeammateMarkPolicy.ShouldDrawMark(true, _inLevel, true, false, entry.Downed,
-                    empSuppressed, true, distance, maxDistance)) continue;
+                    false, true, distance, maxDistance)) continue;
                 int pixels = TeammateMarkPolicy.FontPixels(TeammateMarkPolicy.DefaultRefPixels, distance, refDistance,
-                    Screen.height, minPixels, maxPixels);
+                    screenHeight, minPixels, maxPixels);
                 var box = new Rect(x - pixels * 0.5f, y - pixels - 4f * resolution, pixels, pixels);
                 if (texture != null)
                 {
@@ -290,16 +293,6 @@ internal static class TeammateMarks
             Warn(error);
             return false;
         }
-    }
-
-    private static float DistanceTo(Vector3 world)
-    {
-        try
-        {
-            if (_local != null) return Vector3.Distance(_local.transform.position, world);
-        }
-        catch { }
-        return float.NaN;
     }
 
     private static Transform ResolveAnchor(PlayerAgent agent, out string kind)

@@ -122,6 +122,39 @@ internal static class CardAttribution
         return new GearCredit(origin, fallbackName);
     }
 
+    // 1.2.56: a host-authoritative local melee kill lost its weapon identity on the wire. Read only
+    // this player's own GearMelee slot/checksum (never the held weapon) and keep a Melee label without
+    // inventing a name/icon when the slot cannot be read.
+    internal static GearCredit Melee(ulong killerLookup)
+    {
+        if (!Plugin.MasterEnabled || killerLookup == 0UL) return default;
+        try
+        {
+            var player = PlayerManager.GetLocalPlayerAgent()?.Owner;
+            if (player == null || player.Lookup != killerLookup) return default;
+            if (!PlayerBackpackManager.TryGetItem(player, InventorySlot.GearMelee, out BackpackItem bp))
+                return new GearCredit(GearOrigin.Melee);
+            var item = bp?.Instance?.TryCast<ItemEquippable>();
+            GearIDRange range = bp?.GearIDRange;
+            uint itemChecksum = GearIconApi.Checksum(item);
+            uint checksum = HostKillMeleeSource.PreferChecksum(itemChecksum, GearIconApi.Checksum(range));
+            if (checksum != 0u)
+            {
+                if (itemChecksum != 0u && item != null) return Credit(GearOrigin.Melee, item);
+                string name = Name(item);
+                string path = GearIconApi.Path(checksum);
+                if (GearIconPolicy.ShouldRequestGeneration(checksum, path))
+                {
+                    if (range != null) GearIconApi.RequestIcon(range);
+                    else if (item != null) GearIconApi.RequestIcon(item);
+                }
+                return new GearCredit(GearOrigin.Melee, name, checksum, path);
+            }
+            return item != null ? Credit(GearOrigin.Melee, item) : new GearCredit(GearOrigin.Melee);
+        }
+        catch { return default; }
+    }
+
     // Never fall back to the currently wielded gun on a delayed event. A category must match exactly one slot.
     internal static GearCredit Capture(DamageRoot root)
     {

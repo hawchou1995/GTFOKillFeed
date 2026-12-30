@@ -259,6 +259,20 @@ internal readonly struct GearCredit
         IconPath = GearIconPolicy.CleanPath(iconPath);
     }
 
+    private GearCredit(GearCredit template, uint gearChecksum, string iconPath)
+    {
+        Origin = template.Origin;
+        Name = template.Name;
+        StyledName = template.StyledName;
+        GearChecksum = gearChecksum;
+        IconKey = GearIconPolicy.IconKey(gearChecksum);
+        IconPath = GearIconPolicy.CleanPath(iconPath);
+    }
+
+    // Keep the captured name/style while completing the missing gear icon identity from a reliable read.
+    internal GearCredit WithIdentity(uint gearChecksum, string iconPath)
+        => new GearCredit(this, gearChecksum, iconPath);
+
     internal static string Clean(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return string.Empty;
@@ -409,7 +423,9 @@ internal sealed class KillCardQueue
             {
                 KillCard previous = _cards[i];
                 if (!previous.Estimated || !ReferenceEquals(previous.Ticket, card.Ticket)) continue;
-                _cards[i] = card.AuthorityCard ? card.ReplaceEstimateWithoutSource(previous) : card.ReplaceEstimate(previous);
+                _cards[i] = card.AuthorityCard && card.Source.Origin == GearOrigin.Unknown
+                    ? card.ReplaceEstimateWithoutSource(previous)
+                    : card.ReplaceEstimate(previous);
                 return true;
             }
             // An already evicted, expired or suppressed estimate must not replay as another kill.

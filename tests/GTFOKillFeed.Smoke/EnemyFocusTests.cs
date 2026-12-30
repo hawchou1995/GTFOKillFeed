@@ -10,7 +10,6 @@ namespace HawChow.GTFOKillFeed;
 // additionally check that the Unity adapter in EnemyFocus.cs is wired to those policies and fails closed.
 internal static class EnemyFocusTests
 {
-    private const string DefaultSource = "D:/Documents/PI/Games/GTFOKillFeed/EnemyFocus.cs";
 
 #if !FOCUS_NO_AUTORUN
     [ModuleInitializer]
@@ -239,8 +238,7 @@ internal static class EnemyFocusTests
     {
         string env = Environment.GetEnvironmentVariable("ENEMY_FOCUS_SOURCE");
         if (!string.IsNullOrEmpty(env) && File.Exists(env)) return File.ReadAllText(env);
-        if (File.Exists(DefaultSource)) return File.ReadAllText(DefaultSource);
-        DirectoryInfo dir = new DirectoryInfo(AppContext.BaseDirectory);
+        DirectoryInfo dir = SourceLayout.SourceDir();
         while (dir != null)
         {
             string candidate = Path.Combine(dir.FullName, "EnemyFocus.cs");

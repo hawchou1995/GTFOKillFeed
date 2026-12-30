@@ -65,11 +65,11 @@ internal static class NativeDeathVisualBridge
     internal static void WrapperEnter(){if(wrapperDepth<int.MaxValue)wrapperDepth++;}
     // Harmony finalizer runs whether the wrapper original was skipped or ran; never alter exception propagation.
     internal static Exception WrapperFinalizer(Exception __exception){if(wrapperDepth>0)wrapperDepth--;return __exception;}
-    internal static void WrapperDecision(Vector3 world,bool accepted,long receipt,int identity)
+    internal static void WrapperDecision(Vector3 world,NativeDeathWrapperOutcome outcome,long receipt,int identity)
     {
         if(!enabled)return;
-        Trace(accepted?NativeDeathTraceReason.WrapperAccepted:NativeDeathTraceReason.WrapperRetained);
-        try{wrapperEvents[wrapperWrite++ % wrapperEvents.Length]=new WrapperEvent{Valid=true,Frame=Time.frameCount,World=world,Accepted=accepted,Receipt=receipt,Identity=identity};if(wrapperWrite>=wrapperEvents.Length)wrapperWrite=0;}catch{}
+        Trace(outcome==NativeDeathWrapperOutcome.Accepted?NativeDeathTraceReason.WrapperAccepted:outcome==NativeDeathWrapperOutcome.Blocked?NativeDeathTraceReason.WrapperBlocked:NativeDeathTraceReason.WrapperRetained);
+        try{wrapperEvents[wrapperWrite++ % wrapperEvents.Length]=new WrapperEvent{Valid=true,Frame=Time.frameCount,World=world,Accepted=outcome==NativeDeathWrapperOutcome.Accepted,Receipt=receipt,Identity=identity};if(wrapperWrite>=wrapperEvents.Length)wrapperWrite=0;}catch{}
     }
     private static bool Same(Vector3 a,Vector3 b)=>NativeDeathVisualPolicy.SamePosition(a.x,a.y,a.z,b.x,b.y,b.z);
     private static bool WrapperMatch(Vector3 world,out long reuse)

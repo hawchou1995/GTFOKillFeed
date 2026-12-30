@@ -832,8 +832,6 @@ internal static class BarPolicy
         private int _frozenId;
 
         internal bool Frozen => _frozen;
-        internal long FrozenPointer => _frozenPointer;
-        internal int FrozenId => _frozenId;
         internal bool Drawn => _drawn;
 
         // Recorded ONLY after a frame was really painted for this object (a rect that never made it to the screen is not

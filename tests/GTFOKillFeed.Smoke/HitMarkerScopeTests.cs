@@ -208,5 +208,106 @@ internal static class HitMarkerScopeTests
         nested.Pop(body);
         check(nested.PartFor(body) == HitMarkerKind.None && nested.PartFor(0) == HitMarkerKind.None,
             "hitmarker-scope: an expired or unknown identity has no part");
+
+        // ---- 1.2.58: same-event limb hitArmor proof + native-local marker gating + bounded fallback receipt ----
+        var proof = new ImpactScopeStack();
+        int proofId = proof.Push(7f, 0f, 0f, HitKind.Normal, 1000, 501);
+        check(proof.ConfirmArmor(1000, 7f, 0f, 0f, 501),
+            "hitmarker-scope 1.2.58: a same-frame proof on the exact same limb upgrades the matching local impact scope");
+        check(proof.TryClaim(1000, 7f, 0f, 0f, true, out HitKind proofKind, out int proofClaim)
+            && proofKind == HitKind.Armor && proofClaim == proofId,
+            "hitmarker-scope 1.2.58: the confirmed hitArmor event claims the armour line and suppresses vanilla noDamage");
+        check(proof.PartFor(proofId) == HitMarkerKind.Armor && proof.TryIdentify(1000, 7f, 0f, 0f, out int proofIdentity) && proofIdentity == proofId,
+            "hitmarker-scope 1.2.58: limb hitArmor proof keeps the same event identity for the paired death line");
+        check(proof.ConfirmArmor(1000, 7f, 0f, 0f, 501) && proof.Depth == 1,
+            "hitmarker-scope 1.2.58: a repeated limb proof is idempotent and never creates a second scope");
+
+        var noProof = new ImpactScopeStack();
+        noProof.Push(7f, 0f, 0f, HitKind.Normal, 1000, 501);
+        check(!noProof.ConfirmArmor(1000, 7.5f, 0f, 0f, 501)
+            && !noProof.TryClaim(1000, 7f, 0f, 0f, true, out _, out _),
+            "hitmarker-scope 1.2.58: the right limb at another position cannot upgrade an unrelated impact");
+        check(!noProof.ConfirmArmor(1000, 7f, 0f, 0f, 999)
+            && !noProof.TryClaim(1000, 7f, 0f, 0f, true, out _, out _),
+            "hitmarker-scope 1.2.58: a proof from another limb at the same position cannot upgrade this scope");
+        check(!noProof.ConfirmArmor(1000, 7f, 0f, 0f, 0),
+            "hitmarker-scope 1.2.58: a missing limb identity never confirms any scope");
+        check(!noProof.ConfirmArmor(1002, 7f, 0f, 0f, 501) && noProof.ConfirmArmor(1001, 7f, 0f, 0f, 501),
+            "hitmarker-scope 1.2.58: stale proofs are rejected while the previous-frame window still matches");
+        var emptyProof = new ImpactScopeStack();
+        check(!emptyProof.ConfirmArmor(1000, 0f, 0f, 0f, 501) && emptyProof.Depth == 0,
+            "hitmarker-scope 1.2.58: a limb proof without an active local scope never invents context");
+        int poppedProof = noProof.Push(8f, 0f, 0f, HitKind.Normal, 1003, 502);
+        noProof.Pop(poppedProof);
+        check(!noProof.ConfirmArmor(1003, 8f, 0f, 0f, 502),
+            "hitmarker-scope 1.2.58: a popped or reused scope cannot inherit a late hitArmor proof");
+        noProof.Reset();
+        check(!noProof.ConfirmArmor(1003, 8f, 0f, 0f, 502),
+            "hitmarker-scope 1.2.58: level reset clears every scope before any late limb proof");
+
+        // One frame, one point, two different limbs from nested damage calls: the proof only reaches its own scope.
+        var nestedLimb = new ImpactScopeStack();
+        int outerBody = nestedLimb.Push(3f, 0f, 0f, HitKind.Normal, 2000, 10);
+        int innerBody = nestedLimb.Push(3f, 0f, 0f, HitKind.Normal, 2000, 20);
+        check(nestedLimb.ConfirmArmor(2000, 3f, 0f, 0f, 10)
+            && nestedLimb.TryClaim(2000, 3f, 0f, 0f, false, out HitKind innerStill, out int innerClaim)
+            && innerStill == HitKind.Normal && innerClaim == innerBody,
+            "hitmarker-scope 1.2.58: a same-point limb proof upgrades only its own scope, never the nested one");
+        check(!nestedLimb.TryClaim(2000, 3f, 0f, 0f, true, out _, out _),
+            "hitmarker-scope 1.2.58: noDamage cannot borrow the confirmed outer armour while the inner scope is unconfirmed");
+        nestedLimb.Pop(innerBody);
+        check(nestedLimb.TryClaim(2000, 3f, 0f, 0f, true, out HitKind provedOuterKind, out int provedOuterClaim)
+            && provedOuterKind == HitKind.Armor && provedOuterClaim == outerBody,
+            "hitmarker-scope 1.2.58: once the nested call returns, the proved outer scope serves its own noDamage event");
+
+        var innerLimb = new ImpactScopeStack();
+        int outerNormal = innerLimb.Push(4f, 0f, 0f, HitKind.Normal, 3000, 30);
+        int innerArmor = innerLimb.Push(4f, 0f, 0f, HitKind.Normal, 3000, 40);
+        check(innerLimb.ConfirmArmor(3000, 4f, 0f, 0f, 40)
+            && innerLimb.TryClaim(3000, 4f, 0f, 0f, true, out HitKind nestedArmorKind, out int nestedArmorId)
+            && nestedArmorKind == HitKind.Armor && nestedArmorId == innerArmor,
+            "hitmarker-scope 1.2.58: a nested same-point proof confirms the inner scope and its exact id");
+        innerLimb.Pop(innerArmor);
+        check(!innerLimb.TryClaim(3000, 4f, 0f, 0f, true, out _, out _)
+            && innerLimb.TryIdentify(3000, 4f, 0f, 0f, out int outerIdentity) && outerIdentity == outerNormal,
+            "hitmarker-scope 1.2.58: the inner proof never leaks onto the outer scope at the same point");
+
+        var adjacent = new ImpactScopeStack();
+        adjacent.Push(0f, 0f, 0f, HitKind.Normal, 4000, 100);
+        adjacent.Push(0.8f, 0f, 0f, HitKind.Normal, 4000, 200);
+        check(!adjacent.ConfirmArmor(4000, 0f, 0f, 0f, 200),
+            "hitmarker-scope 1.2.58: a same-frame adjacent impact must be confirmed at its own impact point");
+        check(adjacent.ConfirmArmor(4000, 0.8f, 0f, 0f, 200),
+            "hitmarker-scope 1.2.58: the adjacent impact confirms at its own point and limb");
+
+        var claimedIds = new ImpactScopeStack();
+        int claimedOuter = claimedIds.Push(1f, 0f, 0f, HitKind.Armor, 5000, 1);
+        int claimedInner = claimedIds.Push(1f, 0f, 0f, HitKind.Armor, 5000, 2);
+        check(claimedIds.TryClaim(5000, 1f, 0f, 0f, true, out _, out int claimed) && claimed == claimedInner && claimed != claimedOuter,
+            "hitmarker-scope 1.2.58: the claimed scope id is the exact event identity for the same-point nested hit");
+
+        check(HitMarkerPolicy.ImpactIsLocal(true, false, false)
+            && HitMarkerPolicy.ImpactIsLocal(false, true, true)
+            && !HitMarkerPolicy.ImpactIsLocal(false, true, false)
+            && !HitMarkerPolicy.ImpactIsLocal(false, false, true)
+            && !HitMarkerPolicy.ImpactIsLocal(false, false, false),
+            "hitmarker-scope 1.2.58: marker scope local gate matches the native LocalPlayerAgent gate without widening score attribution");
+
+        var fallbacks = new HitMarkerFallbackBudget();
+        int acceptedFallbacks = 0;
+        for (int r = 0; r < (int)HitMarkerFallbackReason.Max; r++)
+            for (int j = 0; j < 4; j++)
+                if (fallbacks.TryTake((HitMarkerFallbackReason)r)) acceptedFallbacks++;
+        check(acceptedFallbacks == (int)HitMarkerFallbackReason.Max * 2 && !fallbacks.TryTake((HitMarkerFallbackReason)0)
+            && !fallbacks.TryTake((HitMarkerFallbackReason)(-1))
+            && !fallbacks.TryTake(HitMarkerFallbackReason.Max),
+            "hitmarker-fallback 1.2.58: fallback diagnostics are bounded (2 per reason, 32 per level)");
+        var perReason = new HitMarkerFallbackBudget();
+        check(perReason.TryTake(HitMarkerFallbackReason.Projection) && perReason.TryTake(HitMarkerFallbackReason.Projection)
+            && !perReason.TryTake(HitMarkerFallbackReason.Projection) && perReason.TryTake(HitMarkerFallbackReason.NoArmorScope),
+            "hitmarker-fallback 1.2.58: a frequent reason cannot hide the first receipt of another reason");
+        perReason.Reset();
+        check(perReason.TryTake(HitMarkerFallbackReason.Exception),
+            "hitmarker-fallback 1.2.58: level reset restores the bounded fallback receipts");
     }
 }

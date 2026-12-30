@@ -183,6 +183,7 @@ Bind 之后应用。两条迁移只写自己的新键，不改写对方的旧键
 | `DamageNumbers/Opacity` | FeedbackPolicy.DefaultNumberOpacity | `Plugin.cs` |
 | `DamageNumbers/ShowShotgunDamageNumbers` | true | `Plugin.cs` |
 | `DamageNumbers/WeakspotColor` | "#E5484D" | `Plugin.cs` |
+| `Diagnostics/HudPerformanceTiming` | false | `Plugin.cs` |
 | `EnemyBar/Anchor` | "Head" | `Plugin.cs` |
 | `EnemyBar/BarHeight` | BarPolicy.DefaultHeight | `Plugin.cs` |
 | `EnemyBar/BarWidth` | BarPolicy.DefaultWidth | `Plugin.cs` |

@@ -7,7 +7,7 @@ namespace HawChow.GTFOKillFeed;
 
 // Focused-enemy health bar: state machine plus IMGUI drawing. Driven by KillHud so it shares the
 // existing Repaint pass, F7 visibility toggle and palette. Read-only, no gameplay calls.
-internal static class EnemyBar
+internal static partial class EnemyBar
 {
     private static readonly Color DefaultBorder = new(0.043f, 0.055f, 0.062f, 1f);
     private static readonly Color DefaultTrack = new(0.086f, 0.100f, 0.110f, 1f);
@@ -37,38 +37,10 @@ internal static class EnemyBar
     private static readonly GUIContent NameContent = new();
     private static readonly GUIContent PartContent = new();
     private static readonly GUIContent NumbersContent = new();
-    // 1.2.22: its own style and content so the stagger row can never borrow (or disturb) the name, weakspot
-    // or C-Foam labels; the colour is the fixed light green from BarPolicy, not a configurable bar colour.
-    private static readonly GUIContent StaggerContent = new();
-    // 1.2.25: the row's line buffer, filled from the present tokens only, so an omitted item can never leave an empty
-    // line and drawing a wrapped row does not allocate. IMGUI is single-threaded, so one buffer is enough.
-    private static readonly string[] StaggerLines = new string[BarPolicy.MaxStaggerTokens];
-
-    // The stagger row is laid out ONCE per frame (BuildStaggerLayout) and that single result feeds both the block height
-    // and the painting. The token strings are cached on the 0.35 s row refresh, so the per-frame pass allocates nothing on
-    // the normal single-line path.
-    private struct StaggerLayout
-    {
-        internal bool Visible;
-        internal int Lines;
-        internal int Font;
-        internal float LineHeight;
-        internal float Height;
-    }
-    private static StaggerLayout _staggerLayout;
-    private static readonly string[] _staggerTokens = new string[BarPolicy.MaxStaggerTokens];
-    private static readonly float[] _staggerWidths = new float[BarPolicy.MaxStaggerTokens];
-    private static int _staggerTokenCount;
-    private static GUIStyle _staggerStyle;
     private static BarPolicy.StaggerValues _stagger = BarPolicy.StaggerValues.None;
-    private static string _labelStagger = string.Empty;
     // 1.2.25: which enemy the cached row describes. A different id means the row is not this target's numbers, so it is
     // recomputed before the next draw instead of being reused inside the 0.35 s refresh window.
     private static int _staggerTargetId = int.MinValue;
-    private static float _nameWidth, _healthWidth, _distanceWidth, _partWidth, _rowSpacing;
-    private static float _partHeight, _statusWidth, _statusHeight;
-    private static bool _partStacked;
-    private static string _firstPair = string.Empty;
     private static EnemyAgent _target;
     private static string _name = string.Empty;
     private static string _weakspotPart = string.Empty, _partLanguage;
@@ -428,7 +400,7 @@ internal static class EnemyBar
                     WithAlpha(border, BarPolicy.TickAlpha * opacity));
             }
             // No focus outline on a frozen frame: the crosshair is no longer on a live enemy.
-            if (!frozenFrame) DrawFocusOutline(bar, edge, barHeight, opacity);
+            if (!frozenFrame) DrawFocusOutline(bar, edge, barHeight, opacity, now);
             DrawLabel(bar, rows, width, height, opacity, border);
 
             DrawStaggerRow(bar, rows, width, height, opacity, border);
@@ -444,7 +416,7 @@ internal static class EnemyBar
     // Focus outline: orange on the enemy's back, red on a weakspot, prismatic when the crosshair is
     // both behind the enemy and on a weakspot. Four fills, no allocation, and nothing is drawn when the
     // option is off or the crosshair is on neither.
-    private static void DrawFocusOutline(Rect rect, float edge, float barHeight, float opacity)
+    private static void DrawFocusOutline(Rect rect, float edge, float barHeight, float opacity, float now)
     {
         bool enabled = Plugin.EnemyBarFocusOutlineEnabled == null || Plugin.EnemyBarFocusOutlineEnabled.Value;
         FocusOutlineKind kind = FocusOutlinePolicy.Classify(
@@ -453,7 +425,7 @@ internal static class EnemyBar
         float thickness = kind == FocusOutlineKind.Prismatic
             ? FocusOutlinePolicy.FoilThickness(barHeight)
             : FocusOutlinePolicy.Thickness(barHeight);
-        float phase = DamageFxPolicy.PhaseFor(Time.unscaledTime);
+        float phase = DamageFxPolicy.PhaseFor(now);
         float left = rect.x - edge - thickness;
         float top = rect.y - edge - thickness;
         float width = rect.width + (edge + thickness) * 2f;
@@ -617,10 +589,6 @@ internal static class EnemyBar
         _labelNumbers = showNumbers ? BarPolicy.Readout(_health, _maxHealth) : string.Empty;
     }
 
-    private static void InvalidateStyles()
-    {
-        _nameStyle = _weakspotStyle = _numbersStyle = _staggerStyle = null;
-    }
 
     private static bool StylesReady()
         => _nameStyle != null && _weakspotStyle != null && _numbersStyle != null && _staggerStyle != null;
@@ -683,125 +651,6 @@ internal static class EnemyBar
         return false;
     }
 
-    // The distance and secondary tag are one step smaller than the header.
-    private static void SetFontSize(int size)
-    {
-        _nameStyle.fontSize = size;
-        _weakspotStyle.fontSize = BarPolicy.NoteFontPixels(size);
-        _numbersStyle.fontSize = size;
-        if (_staggerStyle != null) _staggerStyle.fontSize = size;
-    }
-
-    // Header and status content share the same width used for placement. Each optional field can be absent.
-    private static float MeasureColumn(float barWidth, int baseFont, int staggerFont, float spacing, bool withStagger,
-        int screenWidth, int screenHeight)
-    {
-        SetFontSize(baseFont);
-        NameContent.text = _labelName;
-        PartContent.text = _labelPart;
-        NumbersContent.text = _labelNumbers;
-        DistanceContent.text = _labelDistance;
-        float scale = BarPolicy.ResolutionScale(screenHeight);
-        float limit = Mathf.Max(1f, screenWidth - 28f * scale);
-        _rowSpacing = spacing;
-        float headerLimit = _labelNumbers.Length > 0 ? Mathf.Min(limit, barWidth) : limit;
-        int minFont = BarPolicy.StaggerMinFontPixels(screenHeight);
-        while (_nameStyle.fontSize > minFont && BarPolicy.JoinedWidth(Measure(NameContent, _nameStyle),
-            Measure(NumbersContent, _numbersStyle), spacing) > headerLimit) SetFontSize(_nameStyle.fontSize - 1);
-        _healthWidth = Mathf.Min(headerLimit, Measure(NumbersContent, _numbersStyle));
-        _nameWidth = Measure(NameContent, _nameStyle);
-        if (_nameWidth > 0f && BarPolicy.JoinedWidth(_nameWidth, _healthWidth, spacing) > headerLimit)
-        {
-            float allowed = Mathf.Max(0f, headerLimit - _healthWidth - (_healthWidth > 0 ? spacing : 0f));
-            string language = Plugin.Language != null ? Plugin.Language.Value : "zh";
-            string suffix = _freezes.Frozen ? BarPolicy.DeathSuffix(language) : string.Empty;
-            for (int length = Math.Min(64, _labelName.Length); length > 0 && _nameWidth > allowed; length--)
-            {
-                string trimmed = BarPolicy.TrimName(_name, length);
-                NameContent.text = _freezes.Frozen ? BarPolicy.DeathName(trimmed, language) : trimmed;
-                _nameWidth = Measure(NameContent, _nameStyle);
-            }
-            if (_nameWidth > allowed) { NameContent.text = suffix; _nameWidth = Mathf.Min(allowed, Measure(NameContent, _nameStyle)); }
-        }
-        _distanceWidth = Measure(DistanceContent, _weakspotStyle);
-        _partWidth = Measure(PartContent, _weakspotStyle);
-        _partHeight = _partWidth > 0f ? _weakspotStyle.fontSize + 8f * scale : 0f;
-        _staggerLayout = default;
-        float green = 0f;
-        if (withStagger) BuildStaggerLayout(staggerFont, screenWidth, screenHeight, ref green);
-        float combined = BarPolicy.JoinedWidth(_partWidth, green, spacing);
-        _partStacked = _partWidth > 0f && green > 0f && (_staggerLayout.Lines > 1 || combined > limit);
-        _statusWidth = _partStacked ? Mathf.Max(_partWidth, green) : combined;
-        if (!_partStacked && _partWidth > 0) _partHeight = Mathf.Max(_partHeight, _staggerLayout.Height);
-        _statusHeight = _partStacked ? _partHeight + _staggerLayout.Height : Mathf.Max(_partHeight, _staggerLayout.Height);
-        return BarPolicy.ColumnWidth(barWidth, _nameWidth, _statusWidth, _distanceWidth, _healthWidth, spacing);
-    }
-
-    // The single stagger-row layout pass: line count, per-line text and width, font size and total height. A normal row
-    // is one line at the configured size and allocates nothing (the token strings are cached on the 0.35 s refresh, and
-    // ClampToWidth only builds a substring when a value is genuinely too long). Only an abnormal value shrinks/wraps.
-    private static void BuildStaggerLayout(int baseFont, int screenWidth, int screenHeight, ref float column)
-    {
-        int count = _staggerTokenCount;
-        if (count == 0) return;
-        if (_staggerStyle == null || screenWidth <= 0 || screenHeight <= 0) return;
-        if (string.IsNullOrEmpty(_labelStagger)) return;
-        float scale = BarPolicy.ResolutionScale(screenHeight);
-        int minFont = BarPolicy.StaggerMinFontPixels(screenHeight);
-        float margin = BarPolicy.StaggerRowMargin(screenHeight);
-        float available = Mathf.Min(BarPolicy.StaggerAvailableWidth(margin, screenWidth, screenHeight), screenWidth - 28f * scale);
-        if (available <= 0f) return;
-        string full = _labelStagger;
-        int font = baseFont;
-        while (font > minFont && MeasureAt(full, font) > available) font--;
-        float fullWidth = MeasureAt(full, font);
-        float widestToken = 0f;
-        for (int i = 0; i < count; i++)
-        {
-            float measured = MeasureAt(_staggerTokens[i], font);
-            if (measured > widestToken) widestToken = measured;
-        }
-        float firstLineWidth = count > 2
-            ? MeasureAt(_firstPair, font)
-            : fullWidth;
-        int planned = BarPolicy.StaggerRows(available, fullWidth, firstLineWidth, widestToken, count);
-        int lines;
-        if (planned <= 1)
-        {
-            lines = 1;
-            StaggerLines[0] = ClampToWidth(full, font, available);
-        }
-        else if (planned == 2 && count > 2)
-        {
-            lines = 2;
-            StaggerLines[0] = ClampToWidth(_firstPair, font, available);
-            StaggerLines[1] = ClampToWidth(_staggerTokens[2], font, available);
-        }
-        else
-        {
-            lines = Math.Min(count, BarPolicy.MaxStaggerTokens);
-            for (int i = 0; i < lines; i++) StaggerLines[i] = ClampToWidth(_staggerTokens[i], font, available);
-        }
-        float widestLine = 0f;
-        for (int i = 0; i < lines; i++)
-        {
-            float measured = MeasureAt(StaggerLines[i], font);
-            _staggerWidths[i] = measured;
-            if (measured > widestLine) widestLine = measured;
-        }
-        if (widestLine <= 0f) return;
-        float lineHeight = font + 8f * scale;
-        _staggerLayout.Visible = true;
-        _staggerLayout.Lines = lines;
-        _staggerLayout.Font = font;
-        _staggerLayout.LineHeight = lineHeight;
-        _staggerLayout.Height = lineHeight * lines;
-        if (widestLine > column) column = widestLine;
-    }
-
-    private static float Measure(GUIContent content, GUIStyle style)
-        => content == null || string.IsNullOrEmpty(content.text) ? 0f : style.CalcSize(content).x;
-
     private static void DrawLabelText(GUIContent content, Rect rect, GUIStyle style, Color color, Color shadow,
         float opacity, float scale)
     {
@@ -848,7 +697,7 @@ internal static class EnemyBar
         if (!_staggerLayout.Visible) return;
         if (screenWidth <= 0 || screenHeight <= 0) return;
         float scale = BarPolicy.ResolutionScale(screenHeight);
-        _staggerStyle.fontSize = _staggerLayout.Font;
+        if (_staggerStyle.fontSize != _staggerLayout.Font) _staggerStyle.fontSize = _staggerLayout.Font;
         float y = bar.y + (rows.StaggerY - rows.BarY) + (_partStacked ? _partHeight : 0f);
         float lineHeight = _partStacked ? _staggerLayout.LineHeight : Mathf.Max(_partHeight, _staggerLayout.LineHeight);
         float axis = bar.center.x;
@@ -864,33 +713,12 @@ internal static class EnemyBar
                 : BarPolicy.CenterRowX(axis, _statusWidth, screenWidth, screenHeight) + _statusWidth - width;
             x -= pad;
             if (x < 0f) x = 0f;
-            StaggerContent.text = StaggerLines[i];
+            // Single line: BuildStaggerLayout's last MeasureAt(StaggerLines[i]) already left that row in StaggerContent;
+            // reading GUIContent.text to compare allocates a fresh string on IL2CPP, so only wrapped rows reassign.
+            if (lines > 1) StaggerContent.text = StaggerLines[i];
             DrawLabelText(StaggerContent, new Rect(x, y + i * lineHeight, width + scale, lineHeight),
                 _staggerStyle, body, shadowColor, opacity, scale);
         }
-    }
-
-    private static float MeasureAt(string text, int font)
-    {
-        if (string.IsNullOrEmpty(text)) return 0f;
-        _staggerStyle.fontSize = font;
-        StaggerContent.text = text;
-        return _staggerStyle.CalcSize(StaggerContent).x;
-    }
-
-    private static string ClampToWidth(string text, int font, float maxWidth)
-    {
-        if (string.IsNullOrEmpty(text) || !KillPolicy.IsFinite(maxWidth) || maxWidth <= 0f) return string.Empty;
-        if (MeasureAt(text, font) <= maxWidth) return text;
-        int low = 0, high = text.Length;
-        while (low < high)
-        {
-            int mid = (low + high + 1) / 2;
-            StaggerContent.text = text.Substring(0, mid) + "…";
-            if (_staggerStyle.CalcSize(StaggerContent).x <= maxWidth) low = mid;
-            else high = mid - 1;
-        }
-        return low <= 0 ? "…" : text.Substring(0, low) + "…";
     }
 
     // 1.2.22/1.2.23/1.2.25: the two part groups and the normal hitreact, read from the focused enemy only (no scene
@@ -1027,9 +855,11 @@ internal static class EnemyBar
             }
         }
         catch { }
-        // Task 3: prefer HawCore's Host snapshot; fall back to the local reading (DamageSyncCompat
-        // when the DamageSync plugin is loaded, else LocalFallback). The local read above is unchanged.
-        HealthReading reading = HawCoreHealthLink.Read(SafeNetworkId(enemy), localHealth, localMax, localUsable, Plugin.DamageSyncLoaded);
+        // 1.2.57: the local host reads the live network role per call (no cached/latched role), so a
+        // host-to-client switch is never stuck; the role-aware selection lives in ReadWithRole.
+        bool localHost = false;
+        try { localHost = SNetwork.SNet.IsMaster; } catch { }
+        HealthReading reading = HawCoreHealthLink.ReadWithRole(SafeNetworkId(enemy), localHealth, localMax, localUsable, Plugin.DamageSyncLoaded, localHost);
         health = reading.Health;
         maxHealth = reading.MaxHealth;
     }
@@ -1093,6 +923,7 @@ internal static class EnemyBar
         _labelSourceName = null;
         _labelSourcePart = null;
         _distanceDecimetres = int.MinValue;
+        InvalidateLayoutCache();
     }
     // ---- 1.2.38: the frozen kill frame -----------------------------------------------------------------------------
     // Called by whoever already owns the game's death hooks (EnemyAgent.OnDead, Dam_EnemyDamageBase.InstantDead). It is
@@ -1237,6 +1068,7 @@ internal static class EnemyBar
         _labelPartVisible = false;
         _labelNumbered = showNumbers;
         _labelSourceName = _name;
+        InvalidateLayoutCache();
         _labelSourcePart = string.Empty;
     }
 

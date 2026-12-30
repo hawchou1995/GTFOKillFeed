@@ -177,7 +177,7 @@ public sealed class Plugin : BasePlugin
         DamageFxDiamondThreshold = Config.Bind("DamageFx", "DiamondThreshold", DamageFxPolicy.DiamondThreshold, "本关累计伤害达到该值时进入钻档。默认 20000。夹取规则同 WhiteThreshold，且永不低于金档。保存即热重载。");
         KillHeavyHealthThreshold = Config.Bind("KillIcon", "HeavyHealthThreshold", KillPolicy.DefaultHeavyHealthThreshold, "敌人血量池大于等于该值时使用 BFV 重型（齿轮）击杀图标，同时它就是击杀音效的 BOSS 档线——一个键、一条线，图标与 BOSS 档永远一致。默认 1000，夹取 1–1000000000，NaN 回落 1000。旧 cfg 把该值设在 120 以下时保留原值（ELITE 区间随之空掉）。保存即热重载，在下一次计入击杀时生效。");
         KillMinorHealthThreshold = Config.Bind("KillIcon", "MinorHealthThreshold", KillDefaults.MinorHealthThreshold, "MINOR 与 ELITE 之间的分界：HealthMax 低于该值为 MINOR。默认 120，夹取 1–1000000000；NaN/Infinity 或非正值回落 120。BOSS 线不在这里，而是既有的 KillIcon/HeavyHealthThreshold，所以图标与 BOSS 档不可能互相矛盾。若重型线不高于本行，ELITE 区间为空（低于重型线是 MINOR，达到即 BOSS）——这是保留既有值的确定性结果，不会有任何代码改写它。保存即热重载，在下一次计入击杀时生效。");
-        HitMarkerEnabled = Config.Bind("HitMarker", "Enabled", HitMarkerPolicy.DefaultEnabled, "用 BFV 命中/击杀线条替换原版标记，画在游戏上报的世界位置上：普通命中、弱点命中、护甲命中各用一种命中动效，击杀用另一种。默认 true；改成 false 完全恢复原版视觉。若替换无法绘制（开关关闭、图标缺失、相机或投影失败、友伤、零伤害命中），该次事件保留原版标记，反馈不会丢失。保存即热重载。");
+        HitMarkerEnabled = Config.Bind("HitMarker", "Enabled", HitMarkerPolicy.DefaultEnabled, "用 BFV 命中/击杀线条替换原版标记，画在游戏上报的世界位置上：普通命中、弱点命中、护甲命中各用一种命中动效，击杀用另一种。默认 true；改成 false 完全恢复原版视觉。若替换无法绘制（开关关闭、图标缺失、相机为空或非有限投影、队列异常、友伤、无装甲凭据的零伤害命中），该次事件保留原版标记，反馈不会丢失；例外是同调用确证的本地炮台：屏内有效命中/击杀继续自绘并压制原版，有限离屏/背后投影与无凭据零伤害压制原版线但不绘制，零伤害不会伪造成装甲。保存即热重载。");
         HitMarkerHitEnabled = Config.Bind("HitMarker", "HitEnabled", true, "命中标记（普通、弱点、护甲三种）独立开关，默认 true，与 1.2.16 行为一致。父开关 HitMarker/Enabled 关闭时无效；关闭本项仍会显示击杀标记。保存即热重载。");
         HitMarkerKillEnabled = Config.Bind("HitMarker", "KillEnabled", true, "击杀标记独立开关，默认 true，与 1.2.16 行为一致。父开关 HitMarker/Enabled 关闭时无效；关闭本项仍会显示命中标记。两者互不影响。保存即热重载。");
         HitMarkerHitAnimation = Config.Bind("HitMarker", "HitAnimation", "A", "命中动效：A = 外扩，线条由命中点向外扩开；B = 回弹，线条先收拢再弹回。忽略大小写与首尾空白，其他值回落到 A，不影响击杀动效。默认 A，保存即热重载。");
@@ -207,22 +207,51 @@ public sealed class Plugin : BasePlugin
         // registered in il2cpp" from Il2CppClassPointerStore<T>..cctor for ANY type in our own assembly
         // before injection; that error path returns IntPtr.Zero and is benign, but a real-machine log could
         // not tell it apart from a missing registration. Each injection now proves itself, one line per type.
-        RegisterComponent<KillHud>(Log);
-        RegisterComponent<CorpseVisualLease>(Log);
-        RegisterComponent<HitMarkerHud>(Log);
+        // 1.2.60: each registration is isolated. A ClassInjector failure on the optional hit/kill line HUD
+        // must not abort Load and take the card, score, counter, enemy bar and HawCore links down with it:
+        // only HitMarkerHud falls back to the stock vanilla indicators.
+        bool killHudRegistered = RegisterComponent<KillHud>(Log);
+        bool corpseRegistered = RegisterComponent<CorpseVisualLease>(Log);
+        bool hitMarkerRegistered = RegisterComponent<HitMarkerHud>(Log);
         // One summary receipt for the whole plugin: three booleans a real-machine log can be checked against,
         // including the benign "Assembly GTFOKillFeed.dll is not registered in il2cpp" Il2CppInterop error that
         // the class-pointer store logs before the injection happens.
-        Log.LogInfo($"[INJECT] class-injection summary: KillHud={ClassInjector.IsTypeRegisteredInIl2Cpp(typeof(KillHud))}"
-            + $";CorpseVisualLease={ClassInjector.IsTypeRegisteredInIl2Cpp(typeof(CorpseVisualLease))}"
-            + $";HitMarkerHud={ClassInjector.IsTypeRegisteredInIl2Cpp(typeof(HitMarkerHud))}"
+        Log.LogInfo($"[INJECT] class-injection summary: KillHud={killHudRegistered}"
+            + $";CorpseVisualLease={corpseRegistered}"
+            + $";HitMarkerHud={hitMarkerRegistered}"
             + $";assembly={typeof(Plugin).Assembly.GetName().Name};note=il2cpp-assembly-error-is-benign");
         EnemyNames.Initialize();
-        KillHud.Instance = AddComponent<KillHud>();
-        HitMarkerHud.Instance = AddComponent<HitMarkerHud>();
+        if (killHudRegistered) KillHud.Instance = AddComponent<KillHud>();
+        else Log?.LogWarning("[INJECT] KillHud unavailable; card/score/counter/enemy-bar HUD not attached");
+        bool hitMarkerAttached = false;
+        if (hitMarkerRegistered)
+        {
+            try
+            {
+                HitMarkerHud.Instance = AddComponent<HitMarkerHud>();
+                hitMarkerAttached = HitMarkerHud.Instance != null;
+            }
+            catch (Exception error)
+            {
+                HitMarkerHud.Instance = null;
+                Log?.LogWarning("[HITMARKER] attach failed: " + error.GetType().Name);
+            }
+        }
+        if (!hitMarkerAttached)
+        {
+            HitMarkerHud.Instance = null;
+            Log?.LogWarning("[HITMARKER] unavailable; registered=" + (hitMarkerRegistered ? "true" : "false")
+                + "; custom hit/kill lines disabled; vanilla indicators stay; cards/score/counter/enemy bar/network links keep running");
+        }
         var harmony = new Harmony(PluginInfo.Guid);
         harmony.PatchAll(typeof(Plugin).Assembly);
-        HitMarkerHud.ApplyPatches(harmony, Log);
+        try { if (hitMarkerAttached) HitMarkerHud.ApplyPatches(harmony, Log); }
+        catch (Exception error)
+        {
+            HitMarkerHud.Instance = null;
+            Log?.LogWarning("[HITMARKER] apply patches failed: " + error.GetType().Name
+                + "; custom hit/kill lines disabled; vanilla indicators stay");
+        }
 
         DamageSyncLoaded = DamageSyncPresent();
         HawCoreHealthLink.ReportSummary();
@@ -282,12 +311,22 @@ public sealed class Plugin : BasePlugin
         return false;
     }
 
-    private static void RegisterComponent<T>(ManualLogSource log) where T : MonoBehaviour
+    private static bool RegisterComponent<T>(ManualLogSource log) where T : MonoBehaviour
     {
-        ClassInjector.RegisterTypeInIl2Cpp<T>();
-        bool registered = ClassInjector.IsTypeRegisteredInIl2Cpp(typeof(T));
-        log.LogInfo($"[INJECT] type={typeof(T).Name};registered={registered};assembly={typeof(Plugin).Assembly.GetName().Name};anchor=il2cpp-class-injection");
-        if (!registered) log.LogWarning($"[INJECT] type={typeof(T).Name} did not register: behaviour attached to it cannot work.");
+        bool registered;
+        try
+        {
+            ClassInjector.RegisterTypeInIl2Cpp<T>();
+            registered = ClassInjector.IsTypeRegisteredInIl2Cpp(typeof(T));
+        }
+        catch (Exception error)
+        {
+            log?.LogWarning($"[INJECT] type={typeof(T).Name};registered=false;error={error.GetType().Name};message={error.Message};assembly={typeof(Plugin).Assembly.GetName().Name};anchor=il2cpp-class-injection");
+            return false;
+        }
+        log?.LogInfo($"[INJECT] type={typeof(T).Name};registered={registered};assembly={typeof(Plugin).Assembly.GetName().Name};anchor=il2cpp-class-injection");
+        if (!registered) log?.LogWarning($"[INJECT] type={typeof(T).Name} did not register: behaviour attached to it cannot work.");
+        return registered;
     }
     // Bounded receipts for the three independent damage-number switches (1.2.16): one line per switch at
     // load and one line per ACTUAL change afterwards, so a real-machine log can prove that saving the cfg

@@ -1,8 +1,8 @@
 {
   "name": "KillFeed",
-  "version_number": "1.2.55",
-  "website_url": "https://qingju.me",
-  "description": "KillFeed 1.2.55 提供 GTFO 本机命中反馈、三档击杀计数、伤害数字、敌人血条、击杀卡片与本局得分。房主使用支持击杀归属的新版 HawCore 时，击杀计数与战斗面板共用同一份权威结果，同一只怪只计一次，房主判定属于队友时本机估算自动改正；客机仍按原有方式估算击杀，旧版主机保持原有行为。敌人血量优先读取 HawCore 提供的主机快照，缺失或过期时回退本地血量，DamageSync 仅作为可选兼容来源。",
+  "version_number": "1.2.60",
+  "website_url": "https://github.com/hawchou1995/GTFOKillFeed",
+  "description": "GTFO 命中反馈、伤害数字、敌人血条、击杀卡片与击杀计分。依赖 BepInEx 与 HawCore，主机和接收方完成握手且支持新版击杀归属时共用同一份权威判定，旧主机保留本地估算，敌人血量在客机优先读取主机数据、主机直接读取本地原生血量，缺失时回退本地血量。",
   "dependencies": [
     "BepInEx-BepInExPack_GTFO-3.2.3",
     "HawChow-HawCore-1.0.0"

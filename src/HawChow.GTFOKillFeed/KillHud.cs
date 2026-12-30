@@ -13,8 +13,7 @@ public sealed class KillHud : MonoBehaviour
     private readonly IconTextureCache _icons = new();
     private string _normalPath, _weakPath, _heavyPath;
     private GUIStyle _titleStyle, _detailStyle, _metricStyle, _pointsStyle;
-    private readonly System.Collections.Generic.List<(GUIStyle Style, string Text, float Width)> _widths = new();
-    private int _measureIndex;
+    private readonly HudTextCache _text;
     private float _resolution;
     private int _styleStep;
     private VisibleKillCard[] _snapshot;
@@ -30,8 +29,9 @@ public sealed class KillHud : MonoBehaviour
     private readonly System.Collections.Generic.Dictionary<string, float> _gearProbeAt = new();
     private readonly System.Collections.Generic.HashSet<string> _gearUnresolvedLogged = new();
     private readonly System.Collections.Generic.HashSet<(string Key,string Path)> _gearResolvedLogged = new();
+    private string[] _gearTickedKeys = new string[8];
     internal static KillHud Instance;
-    public KillHud(IntPtr pointer) : base(pointer) { }
+    public KillHud(IntPtr pointer) : base(pointer) { _text = new HudTextCache(MeasureText); }
     private void Update()
     {
         long updateTiming=HudStageTiming.Begin();
@@ -57,6 +57,9 @@ public sealed class KillHud : MonoBehaviour
                 _masterActive = true;
                 KillTracker.ObserveState(GameStateManager.CurrentStateName);
             }
+            // 1.2.55: push HawCore's shared combo window into local scoring every frame from Update,
+            // so score window refreshes never depend on OnGUI or on the HUD being visible.
+            HawCoreScores.SyncWindow();
             timing=HudStageTiming.Begin();
             DamageNumbers.Tick(now); CorpseFeedback.Tick(now); TeammateMarks.Tick(now, _visible);
             HudStageTiming.End(timing,"KillHud.damage/corpse/teammates");
@@ -102,9 +105,9 @@ public sealed class KillHud : MonoBehaviour
         catch (Exception error) { Warn("draw", error.Message); }
         finally { GUI.color = previous; HudStageTiming.End(timing,"KillHud.OnGUI paint"); }
     }
-    private static string CardTitle(KillCard card)
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+    private static string CardTitle(KillCard card, bool zh)
     {
-        bool zh = KillPolicy.IsChinese(Plugin.Language.Value);
         if (card.Title.Text != null && card.Title.Chinese == zh) return card.Title.Text;
         string verdict = card.Tier == KillTier.Boss ? (zh ? "重装击杀" : "HEAVY KILL")
             : card.Kind == KillKind.Weakspot ? (zh ? "弱点击杀" : "WEAKPOINT") : (zh ? "击杀" : "KILL");
@@ -203,52 +206,33 @@ public sealed class KillHud : MonoBehaviour
     }
 
     [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
-    private float TextWidth(GUIStyle style, string text)
+    private float TextWidth(GUIStyle style, string text) => _text.Width(style, text);
+
+    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+    private float MeasureText(object style, string text)
     {
-        if (string.IsNullOrEmpty(text)) return 0;
-        // One entry per measurement in the active stack. Reordering only causes misses.
-        int i = _measureIndex++;
-        if (i == _widths.Count) _widths.Add(default);
-        var old = _widths[i];
-        if (ReferenceEquals(old.Style, style) && old.Text == text) return old.Width;
         _measure.text = text;
-        float width = Mathf.Ceil(style.CalcSize(_measure).x) + 1f;
-        _widths[i] = (style, text, width);
-        return width;
+        return Mathf.Ceil(((GUIStyle)style).CalcSize(_measure).x) + 1f;
     }
 
     [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
-    private string Fit(GUIStyle style, string text, float width)
-    {
-        if (TextWidth(style, text) <= width + 0.01f) return text;
-        if (width < TextWidth(style, "…")) return string.Empty;
-        int low = 0, high = text.Length;
-        while (low < high)
-        {
-            int mid = (low + high + 1) / 2;
-            int end = char.IsHighSurrogate(text[mid - 1]) ? mid - 1 : mid;
-            if (TextWidth(style, text.Substring(0, end) + "…") <= width) low = mid;
-            else high = mid - 1;
-        }
-        if (low > 0 && char.IsHighSurrogate(text[low - 1])) low--;
-        return text.Substring(0, low) + "…";
-    }
+    private string Fit(GUIStyle style, string text, float width) => _text.Fit(style, text, width);
 
     [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
-    private float MetricsWidth(KillCard card, float scale)
+    private float MetricsWidth(KillCard card, float scale, bool showDistance, bool showHealth)
     {
-        float distance = Plugin.ShowDistance.Value ? TextWidth(_metricStyle, card.DistanceText) : 0;
-        float health = Plugin.ShowEnemyHealth.Value ? TextWidth(_metricStyle, card.HealthText) : 0;
+        float distance = showDistance ? TextWidth(_metricStyle, card.DistanceText) : 0;
+        float health = showHealth ? TextWidth(_metricStyle, card.HealthText) : 0;
         float width = Mathf.Max(distance, health);
         return width > 0 ? width + 16f * scale : 0f;
     }
 
     [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
-    private float MeasureCardWidth(VisibleKillCard visible, float iconSize, float scale, float maxWidth)
+    private float MeasureCardWidth(VisibleKillCard visible, float iconSize, float scale, float maxWidth, bool zh, bool showDistance, bool showHealth)
     {
         var card = visible.Card;
-        float text = Mathf.Max(TextWidth(_titleStyle, CardTitle(card)), GearWidth(card, GearLine(card), scale));
-        return FeedbackPolicy.CardWidth(iconSize, Mathf.Max(182f * scale, text + MetricsWidth(card, scale) + 3f), scale, maxWidth);
+        float text = Mathf.Max(TextWidth(_titleStyle, CardTitle(card, zh)), GearWidth(card, GearLine(card), scale));
+        return FeedbackPolicy.CardWidth(iconSize, Mathf.Max(182f * scale, text + MetricsWidth(card, scale, showDistance, showHealth) + 3f), scale, maxWidth);
     }
 
     private static void Label(Rect box, string value, GUIStyle style, Color tone, float alpha, float scale)
@@ -268,18 +252,18 @@ public sealed class KillHud : MonoBehaviour
         return badge > 1f ? baseHeight + badge + KillIconPolicy.BadgeGap(iconSize) : baseHeight;
     }
     [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
-    private void DrawCard(VisibleKillCard visible, Rect rect, float iconSize, float scale)
+    private void DrawCard(VisibleKillCard visible, Rect rect, float iconSize, float scale, bool zh, bool showDistance, bool showHealth, float panel)
     {
         var card = visible.Card;
         bool weak = card.Kind == KillKind.Weakspot;
         float alpha = visible.Alpha;
-        float panel = FeedbackPolicy.PanelAlpha(Plugin.BackgroundOpacity != null ? Plugin.BackgroundOpacity.Value : FeedbackPolicy.DefaultPanelOpacity);
         GUI.color = new Color(0.055f, 0.064f, 0.068f, panel * alpha);
         GUI.DrawTexture(rect, Texture2D.whiteTexture);
         GUI.color = new Color(0.28f, 0.31f, 0.32f, FeedbackPolicy.RuleAlpha(panel) * alpha);
         GUI.DrawTexture(new Rect(rect.x, rect.y, rect.width, scale), Texture2D.whiteTexture);
         Color tone = card.Tier == KillTier.Boss ? HeavyTone : weak ? Accent : Ink;
-        float badgeSpace = card.Flight == KillFlight.None ? 0 : KillIconPolicy.BadgeSize(iconSize) + KillIconPolicy.BadgeGap(iconSize);
+        float badge = KillIconPolicy.BadgeSize(iconSize), badgeGap = KillIconPolicy.BadgeGap(iconSize);
+        float badgeSpace = card.Flight == KillFlight.None ? 0 : badge + badgeGap;
         var iconRect = new Rect(rect.x + 8f * scale, rect.y + (rect.height - iconSize - badgeSpace) * 0.5f, iconSize, iconSize);
         GUI.color = new Color(1, 1, 1, alpha);
         // The icon family follows the SAME tier the kill cue consumed (light/medium/heavy), through the one
@@ -289,29 +273,27 @@ public sealed class KillHud : MonoBehaviour
         if (texture != null) GUI.DrawTexture(iconRect, texture, ScaleMode.ScaleToFit, true);
         // Flight identity stays readable in card mode too, and with the SAME geometry as the head-top path:
         // one badge row below the icon box (review I5). CardHeight reserves that row.
-        float badge = KillIconPolicy.BadgeSize(iconSize);
-        KillIconHud.DrawFlightMark(card.Flight, iconRect.center.x, iconRect.yMax + KillIconPolicy.BadgeGap(iconSize), badge, alpha);
+        KillIconHud.DrawFlightMark(card.Flight, iconRect.center.x, iconRect.yMax + badgeGap, badge, alpha);
         float left = iconRect.xMax + 10f * scale;
         float available = rect.xMax - left - 12f * scale;
-        float metricsDesired = MetricsWidth(card, scale);
+        float metricsDesired = MetricsWidth(card, scale, showDistance, showHealth);
         float metrics = GearIconPolicy.MetricsWidth(available, metricsDesired, scale);
         float body = Mathf.Max(0f, available - metrics);
         float top = rect.center.y - GearIconPolicy.ContentHeight(scale) * 0.5f;
         var first = new Rect(left, top, body, 21f * scale);
         var second = new Rect(left, top + 22f * scale, body, GearIconPolicy.RowHeight(scale));
-        Label(first, Fit(_titleStyle, CardTitle(card), body), _titleStyle, tone, alpha, scale);
+        Label(first, Fit(_titleStyle, CardTitle(card, zh), body), _titleStyle, tone, alpha, scale);
         DrawGear(second, card, GearLine(card), alpha, scale);
         float right = left + body + 10f * scale;
         float slot = Mathf.Max(0, metrics - 10f * scale);
-        if (Plugin.ShowDistance.Value) Label(new Rect(right, first.y, slot, first.height), Fit(_metricStyle, card.DistanceText, slot), _metricStyle, Ink, alpha, scale);
-        if (Plugin.ShowEnemyHealth.Value) Label(new Rect(right, second.y, slot, second.height), Fit(_metricStyle, card.HealthText, slot), _metricStyle, Ink, alpha * 0.85f, scale);
+        if (showDistance) Label(new Rect(right, first.y, slot, first.height), Fit(_metricStyle, card.DistanceText, slot), _metricStyle, Ink, alpha, scale);
+        if (showHealth) Label(new Rect(right, second.y, slot, second.height), Fit(_metricStyle, card.HealthText, slot), _metricStyle, Ink, alpha * 0.85f, scale);
     }
 
     [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
-    private void DrawScore(ScoreView score, float y, float scale, float maximum)
+    private void DrawScore(ScoreView score, float y, float scale, float maximum, int screenW, float horizontalOffset, bool zh)
     {
         if (score.Alpha <= 0 || (score.HitPoints == 0 && score.KillPoints == 0)) return;
-        bool zh = KillPolicy.IsChinese(Plugin.Language.Value);
         var key = (score.HitPoints, score.KillPoints, score.Streak, score.Estimated, zh);
         if (_scoreKey != key)
         {
@@ -323,7 +305,7 @@ public sealed class KillHud : MonoBehaviour
         float number = TextWidth(_pointsStyle, points);
         float gap = 20f * scale;
         float width = Mathf.Min(maximum, TextWidth(_detailStyle, summary) + number + gap + 3f);
-        float x = FeedbackPolicy.CenteredCardX(Screen.width, width, Plugin.HorizontalOffset.Value, 12f);
+        float x = FeedbackPolicy.CenteredCardX(screenW, width, horizontalOffset, 12f);
         float left = Mathf.Max(0f, width - number - gap);
         Label(new Rect(x, y, left, 24f * scale), Fit(_detailStyle, summary, left), _detailStyle, Ink, score.Alpha, scale);
         Label(new Rect(x + width - number, y, number, 24f * scale), points, _pointsStyle, Gold, score.Alpha, scale);
@@ -337,16 +319,18 @@ public sealed class KillHud : MonoBehaviour
         VisibleKillCard[] cards = _snapshot = KillTracker.Snapshot(now, _snapshot);
         int painted = 0;
         int logMask = 0;
+        bool cardEnabled = Plugin.KillCardEnabled == null || Plugin.KillCardEnabled.Value;
         for (int i = 0; i < cards.Length; i++)
-            if (PaintsCard(cards[i].Card, Plugin.KillCardEnabled == null || Plugin.KillCardEnabled.Value)) cards[painted++] = cards[i];
-        if (Plugin.KillCardEnabled != null && !Plugin.KillCardEnabled.Value) return;
-        ScoreView score = KillTracker.Counters.Score(Environment.TickCount64);
+            if (PaintsCard(cards[i].Card, cardEnabled)) cards[painted++] = cards[i];
+        if (!cardEnabled) return;
+        ScoreView score = KillTracker.RecentScore();
         if (painted == 0 && score.Alpha <= 0) return;
-        float resolution = Mathf.Clamp(Screen.height / 1080f, 0.75f, 1.6f);
-        _measureIndex = 0;
+        int screenW = Screen.width, screenH = Screen.height;
+        float resolution = Mathf.Clamp(screenH / 1080f, 0.75f, 1.6f);
+        _text.BeginFrame();
         if (_resolution != resolution)
         {
-            _widths.Clear();
+            _text.Reset();
             _titleStyle.fontSize = Mathf.RoundToInt(15f * resolution);
             _detailStyle.fontSize = Mathf.RoundToInt(13f * resolution);
             _metricStyle.fontSize = Mathf.RoundToInt(12f * resolution);
@@ -358,12 +342,16 @@ public sealed class KillHud : MonoBehaviour
         // badge drawn below the icon box always stays inside the panel and the stack stays aligned.
         float height = CardHeight(icon, resolution);
         float step = height + 5f * resolution;
-        int fit = Math.Max(1, (int)((Screen.height - 24f - 32f * resolution) / step));
+        int fit = Math.Max(1, (int)((screenH - 24f - 32f * resolution) / step));
         int first = Math.Max(0, painted - fit);
-        float maxWidth = Mathf.Max(0f, Mathf.Min(Screen.width - 32f, 430f * resolution));
-        float baseY = Mathf.Clamp(Screen.height * 0.78f + Plugin.VerticalOffset.Value,
-            12f + Mathf.Max(0, painted - first - 1) * step, Screen.height - height - 32f * resolution - 12f);
+        float maxWidth = Mathf.Max(0f, Mathf.Min(screenW - 32f, 430f * resolution));
+        float horizontalOffset = Plugin.HorizontalOffset.Value;
+        float baseY = Mathf.Clamp(screenH * 0.78f + Plugin.VerticalOffset.Value,
+            12f + Mathf.Max(0, painted - first - 1) * step, screenH - height - 32f * resolution - 12f);
         float maxDistance = Plugin.MaxDistance?.Value ?? KillDefaults.MaxDistance;
+        bool zh = KillPolicy.IsChinese(Plugin.Language.Value);
+        bool showDistance = Plugin.ShowDistance.Value, showHealth = Plugin.ShowEnemyHealth.Value;
+        float panel = FeedbackPolicy.PanelAlpha(Plugin.BackgroundOpacity != null ? Plugin.BackgroundOpacity.Value : FeedbackPolicy.DefaultPanelOpacity);
         float width = 0f;
         for (int i = first; i < painted; i++)
         {
@@ -378,23 +366,24 @@ public sealed class KillHud : MonoBehaviour
                 logMask |= 1 << i;
             }
             cards[i] = shown;
-            width = Mathf.Max(width, MeasureCardWidth(shown, icon, resolution, maxWidth));
+            width = Mathf.Max(width, MeasureCardWidth(shown, icon, resolution, maxWidth, zh, showDistance, showHealth));
         }
-        float x = FeedbackPolicy.CenteredCardX(Screen.width, width, Plugin.HorizontalOffset.Value, 12f);
+        float x = FeedbackPolicy.CenteredCardX(screenW, width, horizontalOffset, 12f);
         for (int i = first; i < painted; i++)
         {
             var shown = cards[i];
             float age = Mathf.Max(0, now - shown.Card.CreatedAt);
-            float enter = Mathf.Pow(1f - Mathf.Clamp01(age / 0.16f), 3f);
+            float t = 1f - Mathf.Clamp01(age / 0.16f);
+            float enter = t >= 1f ? 1f : t <= 0f ? 0f : Mathf.Pow(t, 3f);
             float y = baseY - (painted - 1 - i) * step + enter * 7f * resolution;
             if ((logMask & (1 << i)) != 0 && _layoutLogs < 8)
             {
                 _layoutLogs++;
-                Plugin.Instance?.Log.LogInfo($"[HUD] card layout enemy={shown.Card.EnemyName};estimated={shown.Card.Estimated};gear={shown.Card.Source.Origin};x={x:0.0};width={width:0.0};center={x + width * 0.5f:0.0};screenCenter={Screen.width * 0.5f:0.0};screen={Screen.width}x{Screen.height}");
+                Plugin.Instance?.Log.LogInfo($"[HUD] card layout enemy={shown.Card.EnemyName};estimated={shown.Card.Estimated};gear={shown.Card.Source.Origin};x={x:0.0};width={width:0.0};center={x + width * 0.5f:0.0};screenCenter={screenW * 0.5f:0.0};screen={screenW}x{screenH}");
             }
-            DrawCard(shown, new Rect(x, y, width, height), icon, resolution);
+            DrawCard(shown, new Rect(x, y, width, height), icon, resolution, zh, showDistance, showHealth, panel);
         }
-        DrawScore(score, baseY + height + 8f * resolution, resolution, maxWidth);
+        DrawScore(score, baseY + height + 8f * resolution, resolution, maxWidth, screenW, horizontalOffset, zh);
     }
 
     // The card channel is its own switch now: a card is painted whenever Card/Enabled is on, and the
@@ -465,6 +454,7 @@ public sealed class KillHud : MonoBehaviour
         // Gear icons are scheduled here (worker probe/read); OnGUI only looks up the applied texture.
         VisibleKillCard[] cards = _gearSnapshot = KillTracker.Snapshot(now, _gearSnapshot);
         if (_gearProbeAt.Count > 64) _gearProbeAt.Clear();
+        int ticked = 0;
         for (int i = 0; i < cards.Length; i++)
         {
             GearCredit source = cards[i].Card.Source;
@@ -486,6 +476,13 @@ public sealed class KillHud : MonoBehaviour
             }
             if (_gearResolvedLogged.Add((source.IconKey,path)))
                 Plugin.Instance?.Log.LogInfo($"[HUD] gear icon path resolved;key={source.IconKey};file={HotReloadPolicy.SafeFileName(path)}");
+            // Repeated ticks for the same icon in one pass are no-ops in IconPipeline (drain + in-flight +
+            // probe throttle all short-circuit); the second card with the same weapon can skip the lookup.
+            bool seen = false;
+            for (int j = 0; j < ticked; j++) if (_gearTickedKeys[j] == source.IconKey) { seen = true; break; }
+            if (seen) continue;
+            if (ticked == _gearTickedKeys.Length) Array.Resize(ref _gearTickedKeys, ticked * 2);
+            _gearTickedKeys[ticked++] = source.IconKey;
             _icons.Tick(source.IconKey, path, now);
         }
         if (_iconsLogged) return;

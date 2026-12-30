@@ -5,8 +5,9 @@ using System.Threading;
 
 namespace HawChow.GTFOKillFeed;
 
-// Task 3: KillFeed's health source. HawCore Host data is preferred when a loaded HawCore plugin
-// exposes a non-stale snapshot for the enemy; otherwise the local Damage.Health reading is used,
+// Task 3: KillFeed's health source. On a client, HawCore Host data is preferred when a loaded
+// HawCore plugin exposes a non-stale snapshot for the enemy; the local host takes its valid native
+// Damage.Health reading directly without opening a client query. Either way the local origin is
 // labelled DamageSyncCompat when the DamageSync plugin is present and LocalFallback otherwise.
 // Pure C# (no BepInEx/Unity) so the headless suite drives the same selection code.
 public enum HealthOrigin
@@ -110,12 +111,27 @@ public static class HawCoreHealthLink
     // Pure source selection: Host (non-stale, usable max) > local reading, labelled DamageSyncCompat
     // when the DamageSync plugin is present and LocalFallback otherwise. A stale or missing Host
     // snapshot never replaces the local reading; an unusable local reading is marked Stale.
+    // 1.2.57: the original five-argument Read stays the public entry point unchanged so already
+    // compiled callers and reflection keep binding to (long, float, float, bool, bool). The
+    // role-aware selection lives in ReadWithRole: on the local host a valid finite native reading
+    // is already the authoritative live value (the host opens no client handshake, so HawCore's
+    // Host snapshot API can only ever answer "missing" for it) and is taken without any client
+    // query, still labelled as a local origin, never Host.
     public static HealthReading Read(long enemyId, float localHealth, float localMaxHealth, bool localUsable, bool damageSyncPresent)
+        => ReadWithRole(enemyId, localHealth, localMaxHealth, localUsable, damageSyncPresent, false);
+
+    public static HealthReading ReadWithRole(long enemyId, float localHealth, float localMaxHealth, bool localUsable, bool damageSyncPresent, bool localHost)
     {
         if (enemyId <= 0L)
         {
             NoteSource("fallback;reason=invalid-id");
             return Local(localHealth, localMaxHealth, localUsable, damageSyncPresent);
+        }
+        if (localHost && UsableLocal(localHealth, localMaxHealth, localUsable))
+        {
+            HealthReading native = Local(localHealth, localMaxHealth, localUsable, damageSyncPresent);
+            NoteSource("local-host;source=" + (native.Origin == HealthOrigin.DamageSyncCompat ? "damagesync-compat" : "local-native"));
+            return native;
         }
         var core = RefreshActive();
         if (core == null) NoteSource("fallback;reason=core-absent");
@@ -191,9 +207,15 @@ public static class HawCoreHealthLink
         return fresh;
     }
 
+    // A local reading is trusted only when the caller marked it usable and the numbers are finite and
+    // in range (health >= 0, max > 0); death at exactly 0 health stays a valid trusted reading.
+    private static bool UsableLocal(float localHealth, float localMaxHealth, bool localUsable)
+        => localUsable && localMaxHealth > 0f && float.IsFinite(localMaxHealth)
+            && localHealth >= 0f && float.IsFinite(localHealth);
+
     private static HealthReading Local(float localHealth, float localMaxHealth, bool localUsable, bool damageSyncPresent)
     {
-        if (!localUsable)
+        if (!UsableLocal(localHealth, localMaxHealth, localUsable))
             return new HealthReading(localHealth, localMaxHealth, HealthOrigin.LocalFallback, true);
         return new HealthReading(localHealth, localMaxHealth,
             damageSyncPresent ? HealthOrigin.DamageSyncCompat : HealthOrigin.LocalFallback, false);

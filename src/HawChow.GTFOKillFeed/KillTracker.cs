@@ -57,6 +57,7 @@ internal sealed class DamageScope
     // Token of the local impact scope published for this damage call (0 = none). Popped by the finalizer,
     // so the hit-indicator event the game may show inside the original method can be tied to this impact.
     internal int ImpactId;
+    internal bool MarkerLocal;
 }
 
 // 1.2.38: the evidence a death callback leaves on the settlement that is still running. It is snapshotted at the
@@ -135,6 +136,9 @@ internal static class KillTracker
             Plugin.Instance?.Log.LogInfo($"[KILLFEED] diagnostics=summary;seen={KillLogBudget.Seen};printed={KillLogBudget.Printed};suppressed={KillLogBudget.Suppressed};policy=first-3-and-every-100-per-kind");
         KillLogBudget.Reset(); CountLogBudget.Reset(); ErrorLogBudget.Reset(); HostKillLogBudget.Reset(); _countSummaryLogged = false;
         Counters.Reset(); KillCounterHud.Reset();
+        HawCoreScores.Reset();
+        _scoreFrame = int.MinValue; _scoreLookup = 0UL; _scoreRecent = default;
+        _localLookupFrame = int.MinValue; _localLookup = 0UL;
         HostKills.Reset(); _agentKeyByGlobalId.Clear(); _agentByKey.Clear();
         ClientCandidateLogBudget.Reset(); ClientCreditLogBudget.Reset(); ClientRefusalLogBudget.Reset();
         Ledger.Reset(); _identityByAgent.Clear(); LedgerLogBudget.Reset(); Cards.Clear(); Bursts.Clear(); _active = null; _originScope = null;
@@ -381,7 +385,8 @@ internal static class KillTracker
         // Publish the impact BEFORE the original damage method runs. The game may show its hit indicator from
         // inside that method, so a context created later (in the finalizer) would arrive too late - and the
         // position here is the game's own impact point, which is what the indicator event will carry.
-        if (root.LocalSource && root.LimbObserved) scope.ImpactId = HitMarkerHud.BeginImpact(position, root.Kind, true);
+        scope.MarkerLocal = root.LimbObserved && MarkerScopeLocal(root, source);
+        if (scope.MarkerLocal) scope.ImpactId = HitMarkerHud.BeginImpact(position, root.Kind, true, LimbPointer(limb));
         if (!root.LocalSource || root.HealthBefore <= 0 || enemy == null || limb == null) return scope;
         try
         {
@@ -420,7 +425,8 @@ internal static class KillTracker
         scope.Root.Position = position; scope.Root.Direction = direction;
         // Same rule as the limb path: ProcessReceivedDamage carries the game's real impact point, and this
         // prefix runs before the original method (which may show the indicator itself).
-        if (scope.Root.LocalSource && scope.Root.LimbObserved) scope.ImpactId = HitMarkerHud.BeginImpact(position, scope.Root.Kind, true);
+        scope.MarkerLocal = scope.Root.LimbObserved && MarkerScopeLocal(scope.Root, source);
+        if (scope.MarkerLocal) scope.ImpactId = HitMarkerHud.BeginImpact(position, scope.Root.Kind, true, LimbPointer(enemy, limbId));
         return scope;
     }
     private static void RecordHit(Dam_EnemyDamageBase enemy, DamageRoot root)
@@ -487,6 +493,7 @@ internal static class KillTracker
         if (!Plugin.MasterEnabled || enemy == null || scope?.Root == null) return;
         DamageRoot root = scope.Root;
         if (root.Invalidated || root.EnemyPointer != enemy.Pointer || !root.LocalSource) return;
+        HawCoreScores.SyncWindow();
         RecordHit(enemy, root);
         KillDecision decision = KillPolicy.ClassifyLethalHit(root.LocalSource, root.HealthBefore, enemy.Health, root.LimbObserved, root.Weakspot);
         if (!decision.Credited || root.Credited) return;
@@ -768,7 +775,7 @@ internal static class KillTracker
     }
     internal static void ObserveState(eGameStateName state)
     {
-        if (state == eGameStateName.InLevel) { Counters.EnterLevel(); HawCoreHostKillsLink.Refresh(true); SyncHostKillState(); CorpseFeedback.EnterLevel(); TeammateMarks.EnterLevel(); KillIconOccluders.EnterLevel(); return; }
+        if (state == eGameStateName.InLevel) { Counters.EnterLevel(); HawCoreHostKillsLink.Refresh(true); SyncHostKillState(); HawCoreScores.Reset(); HawCoreScores.SyncWindow(); CorpseFeedback.EnterLevel(); TeammateMarks.EnterLevel(); KillIconOccluders.EnterLevel(); return; }
         // 1.2.38: one bounded receipt per level, before the reset wipes the tallies. A level that counted nothing
         // still says why (the refusal groups), so a quiet log can never be mistaken for a quiet counter.
         LogCounterSummary("state:" + state);
@@ -787,6 +794,38 @@ internal static class KillTracker
     {
         try { var owner = source?.TryCast<PlayerAgent>()?.Owner; return owner != null && owner.IsLocal ? (true, owner.Lookup) : (false, 0); }
         catch { return (false, 0); }
+    }
+    // 1.2.58: marker-only local gate matching native LocalPlayerAgent.IsLocallyOwned. Never widens score
+    // attribution. Null source and any interop exception degrade to the existing root-local verdict.
+    private static bool MarkerScopeLocal(DamageRoot root, Agent source)
+    {
+        bool rootLocal = root != null && root.LocalSource;
+        bool player = false, owned = false;
+        try
+        {
+            if (source != null)
+            {
+                player = source.TryCast<PlayerAgent>() != null;
+                owned = player && source.IsLocallyOwned;
+            }
+        }
+        catch { player = false; owned = false; }
+        return HitMarkerPolicy.ImpactIsLocal(rootLocal, player, owned);
+    }
+    private static long LimbPointer(Dam_EnemyDamageLimb limb)
+    {
+        try { return limb != null && !limb.WasCollected ? limb.Pointer.ToInt64() : 0; }
+        catch { return 0; }
+    }
+    private static long LimbPointer(Dam_EnemyDamageBase enemy, int limbId)
+    {
+        try
+        {
+            if (enemy == null || limbId < 0) return 0;
+            var limbs = enemy.DamageLimbs;
+            return limbs != null && limbId < limbs.Length ? LimbPointer(limbs[limbId]) : 0;
+        }
+        catch { return 0; }
     }
     // Flight identity: the game's own behavior block, never a guess from the enemy name or id. The agent
     // exposes it directly; the data-block lookup is the fallback for an agent whose reference is not
@@ -1018,6 +1057,7 @@ internal static class KillTracker
         try
         {
             if (!Plugin.MasterEnabled) return false;
+            HawCoreScores.SyncWindow();
             if (SNetwork.SNet.IsMaster || GameStateManager.CurrentStateName != eGameStateName.InLevel || enemy == null || SafeNetworkId(agent) == 0) return false;
             KillTier tier = KillPolicy.ClassifyTier(enemy.HealthMax, CounterTierBoundaries());
             bool competing = active != null && active.EnemyPointer == enemy.Pointer && active.SourceKnown && !active.LocalSource;
@@ -1099,6 +1139,69 @@ internal static class KillTracker
         HostKills.ConfigureTier(HostKillTier);
     }
 
+    // 1.2.55: shared cumulative score display. One frame snapshot (real local lookup + frame number)
+    // feeds both display paths: KillCounterHud's persistent row and KillHud's short-lived hint.
+    private static int _localLookupFrame = int.MinValue;
+    private static ulong _localLookup;
+    private static int _scoreFrame = int.MinValue;
+    private static ulong _scoreLookup;
+    private static ScoreView _scoreRecent;
+
+    // The real local player network lookup, read once per frame (mid-round join / lookup change
+    // re-reads on the next frame; a missing identity is never cached permanently).
+    private static ulong LocalLookup(int frame)
+    {
+        if (frame == _localLookupFrame) return _localLookup;
+        ulong lookup = 0UL;
+        try
+        {
+            var player = PlayerManager.GetLocalPlayerAgent();
+            if (player != null && player.Owner != null) lookup = player.Owner.Lookup;
+        }
+        catch { }
+        _localLookupFrame = frame;
+        _localLookup = lookup;
+        return lookup;
+    }
+
+    private static ScoreView FrameRecent(int frame, ulong lookup, long now)
+    {
+        if (frame == _scoreFrame && lookup == _scoreLookup) return _scoreRecent;
+        _scoreRecent = Counters.Score(now);
+        _scoreFrame = frame;
+        _scoreLookup = lookup;
+        return _scoreRecent;
+    }
+
+    // Persistent native counter row (KillCounterHud): HawCore's authoritative cumulative counts and
+    // total override the local estimate when served; otherwise the existing local values remain.
+    internal static ScoreBoard Scores()
+    {
+        int frame = Time.frameCount;
+        ulong lookup = LocalLookup(frame);
+        long now = Environment.TickCount64;
+        ScoreView recent = FrameRecent(frame, lookup, now);
+        int minor = Counters.Get(KillTier.Minor, out bool minorEst);
+        int elite = Counters.Get(KillTier.Elite, out bool eliteEst);
+        int boss = Counters.Get(KillTier.Boss, out bool bossEst);
+        return HawCoreScores.Counter(lookup, frame, now, minor, minorEst, elite, eliteEst, boss, bossEst, recent.Total, recent.Estimated);
+    }
+
+    // Short-lived hint (KillHud): reads the same frame snapshot through the shared path, but returns
+    // only the local recent hit / kill-streak view - cumulative values never enter the hint or audio.
+    internal static ScoreView RecentScore()
+    {
+        int frame = Time.frameCount;
+        ulong lookup = LocalLookup(frame);
+        long now = Environment.TickCount64;
+        ScoreView recent = FrameRecent(frame, lookup, now);
+        int minor = Counters.Get(KillTier.Minor, out bool minorEst);
+        int elite = Counters.Get(KillTier.Elite, out bool eliteEst);
+        int boss = Counters.Get(KillTier.Boss, out bool bossEst);
+        HawCoreScores.Hint(lookup, frame, now, minor, minorEst, elite, eliteEst, boss, bossEst, recent.Total, recent.Estimated);
+        return recent;
+    }
+
     // Only a subscribed, capture-active host with a resolved local lookup hands credit to the shared
     // entry. Older HawCore, failed subscription and hot unload fall back to the original exact path.
     private static bool SharedHostCreditsActive()
@@ -1114,6 +1217,7 @@ internal static class KillTracker
         {
             HawCoreHostKillsLink.Refresh();
             SyncHostKillState();
+            HawCoreScores.SyncWindow();
             bool sharedHost = SharedHostCreditsActive();
             HostKillVerdict verdict = HostKills.Accept(e);
             if (verdict.Outcome == HostKillOutcome.OtherAttribution)
@@ -1162,10 +1266,16 @@ internal static class KillTracker
         var flight = KillPresentationPolicy.Build(kind, healthMax, CounterTierBoundaries(),
             IsFlyer(agent), HasArmorLimb(enemy)).Flight;
         string rawName = ResolveEnemyName(agent);
+        // 1.2.56: the host event has no weapon identity; a locally proven melee kill resolves its own
+        // GearMelee slot / already captured hit snapshot, every other cause stays Unknown.
+        GearOrigin replacedOrigin = verdict.Replaced != null ? verdict.Replaced.Source.Origin : GearOrigin.Unknown;
+        GearCredit source = default;
+        if (HostKillMeleeSource.ShouldResolve(e.Cause, verdict.Counted, replacedOrigin))
+            source = HostKillMeleeSource.Choose(verdict.Replaced != null ? verdict.Replaced.Source : default(GearCredit),
+                CardAttribution.Melee(e.KillerLookup));
         var card = new KillCard(kind, verdict.Tier, EnemyNames.Resolve(agent.EnemyDataID, rawName), distance, healthMax, now,
             Plugin.MaxDistance?.Value ?? KillDefaults.MaxDistance, agent.EnemyDataID, flight,
-            source: default, estimated: false, ticket: verdict.Replaced, authorityCard: true);
-        // Authority carries no weapon proof: KillCardQueue replaces the estimate without inheriting its gear.
+            source: source, estimated: false, ticket: verdict.Replaced, authorityCard: true);
         QueueCard(card, now);
     }
 

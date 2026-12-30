@@ -23,7 +23,9 @@ internal readonly struct ScoreView
     }
 }
 
-// One local score per expedition. A burst spans consecutive events less than two seconds apart.
+// One local score per expedition. A burst spans consecutive events less than the shared window apart.
+// The window is injectable at runtime (HawCore combo timing) and defaults to the 3000 ms baseline; hits,
+// the kill chain and the View fade all read this one value.
 internal sealed class RoundScore
 {
     private struct Budget { internal long Damage; internal float Before, Remaining; }
@@ -31,7 +33,13 @@ internal sealed class RoundScore
     private int _total, _hits, _kills, _chain;
     private double _fraction;
     private long _last = -1, _lastKill = -1;
-    private const int Window = 2000;
+    internal const int DefaultWindowMs = 3000;
+    private static int _windowMs = DefaultWindowMs;
+    internal static int WindowMs
+    {
+        get => _windowMs;
+        set => _windowMs = value > 0 ? value : DefaultWindowMs;
+    }
 
     internal void Reset()
     {
@@ -44,8 +52,9 @@ internal sealed class RoundScore
 
     private void Start(long now)
     {
-        if (_last < 0 || now < _last || now - _last >= Window) _hits = _kills = 0;
-        if (_lastKill >= 0 && (now < _lastKill || now - _lastKill >= Window)) _kills = 0;
+        int window = WindowMs;
+        if (_last < 0 || now < _last || now - _last >= window) _hits = _kills = 0;
+        if (_lastKill >= 0 && (now < _lastKill || now - _lastKill >= window)) _kills = 0;
         _last = now;
     }
 
@@ -74,7 +83,7 @@ internal sealed class RoundScore
     internal int Kill(long now)
     {
         Start(now);
-        if (_lastKill < 0 || now < _lastKill || now - _lastKill >= Window) _chain = 0;
+        if (_lastKill < 0 || now < _lastKill || now - _lastKill >= WindowMs) _chain = 0;
         _lastKill = now;
         _chain = KillCounterTotals.Saturate(_chain, 1);
         int award = Bonus(_chain);
@@ -94,9 +103,10 @@ internal sealed class RoundScore
 
     internal ScoreView View(long now, bool estimated)
     {
+        int window = WindowMs;
         long age = now - _last;
-        float alpha = _last < 0 || age < 0 || age >= Window ? 0f : Math.Min(1f, (Window - age) / 400f);
-        bool recentKill = _lastKill >= 0 && now >= _lastKill && now - _lastKill < Window;
+        float alpha = _last < 0 || age < 0 || age >= window ? 0f : Math.Min(1f, (window - age) / 400f);
+        bool recentKill = _lastKill >= 0 && now >= _lastKill && now - _lastKill < window;
         return new ScoreView(_total, _hits, recentKill ? _kills : 0, recentKill ? _chain : 0, alpha, estimated);
     }
 }

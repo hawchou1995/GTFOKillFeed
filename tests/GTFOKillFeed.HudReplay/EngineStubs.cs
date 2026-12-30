@@ -94,5 +94,17 @@ namespace HawChow.GTFOKillFeed
     internal class Log {internal List<string> Lines=new();internal void LogInfo(string line)=>Lines.Add(line);}
     internal class Plugin {internal static Setting KillCounterEnabled=new();internal static Setting Enabled=new();internal static bool MasterEnabled=>Enabled!=null&&Enabled.Value;internal static Plugin Instance=new();internal Log Log=new();}
     internal static class KillHud {internal static UnityEngine.Color Ink=new(.91f,.925f,.92f),Accent=new(.9f,.67f,.34f);}
-    internal static class KillTracker {internal static KillCounterTotals Counters=new();}
+    internal static class KillTracker
+    {
+        internal static KillCounterTotals Counters=new();
+        // 1.2.56+: the production counter HUD reads one ScoreBoard snapshot per frame.
+        internal static ScoreBoard Scores()
+        {
+            int minor=Counters.Get(KillTier.Minor, out bool me);
+            int elite=Counters.Get(KillTier.Elite, out bool ee);
+            int boss=Counters.Get(KillTier.Boss, out bool be);
+            ScoreView recent=Counters.Score(Environment.TickCount64);
+            return new ScoreBoard(minor,me,elite,ee,boss,be,recent.Total,recent.Estimated,false,0L);
+        }
+    }
 }

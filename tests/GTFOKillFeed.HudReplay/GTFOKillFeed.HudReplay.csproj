@@ -11,6 +11,7 @@
     <Compile Include="../../src/HawChow.GTFOKillFeed/GearNameText.cs" Link="GearNameText.cs" />
     <Compile Include="../../src/HawChow.GTFOKillFeed/GearIconPolicy.cs" Link="GearIconPolicy.cs" />
     <Compile Include="../../src/HawChow.GTFOKillFeed/RoundScore.cs" Link="RoundScore.cs" />
+    <Compile Include="../../src/HawChow.GTFOKillFeed/HawCoreScores.cs" Link="HawCoreScores.cs" />
     <Compile Include="../../src/HawChow.GTFOKillFeed/KillCounterAnchorPolicy.cs" Link="KillCounterAnchorPolicy.cs" />
   </ItemGroup>
 </Project>

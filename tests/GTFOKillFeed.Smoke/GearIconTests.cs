@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Reflection;
 using HawChow.GTFOKillFeed;
 
 // TDD coverage for lethal gear attribution + weapon icon identity/loading policy.
@@ -95,8 +96,7 @@ internal static class GearIconTests
 
         // F9 preview cards have no lethal event, so their gear identity must come from the same
         // equipped-gear attribution path as combat cards (checksum, icon path, delayed generation).
-        DirectoryInfo root = new DirectoryInfo(AppContext.BaseDirectory);
-        while (root != null && !File.Exists(Path.Combine(root.FullName, "GTFOKillFeed.csproj"))) root = root.Parent;
+        DirectoryInfo root = SourceLayout.SourceDir();
         if (root == null) throw new InvalidOperationException("gear icon source root missing");
         string tracker = File.ReadAllText(Path.Combine(root.FullName, "KillTracker.cs"));
         int addStart = tracker.IndexOf("internal static void AddPreview", StringComparison.Ordinal);
@@ -119,5 +119,122 @@ internal static class GearIconTests
             && tick.Contains("_icons.Tick(source.IconKey, path, now)")
             && !tick.Contains("IconToken"),
             "f9 preview: the card icon tick retries every queued card (including F9 previews) by gear checksum and loads its texture");
+
+        // Melee host-authoritative exact cards: the host event carries cause=Melee but no weapon identity.
+        // A local melee kill must use the player's own GearMelee slot / checksum (or the hit snapshot the
+        // estimate already captured), never the currently held weapon, and other players or causes must not
+        // be backfilled. Old 1.2.55/1.2.56 exact-card path wrote source: default, so the card had no weapon icon.
+        int exactStart = tracker.IndexOf("private static void QueueHostExactCard", StringComparison.Ordinal);
+        int exactEnd = exactStart >= 0 ? tracker.IndexOf("private static void QueueCard", exactStart, StringComparison.Ordinal) : -1;
+        string exactBody = exactStart >= 0 && exactEnd > exactStart ? tracker.Substring(exactStart, exactEnd - exactStart) : string.Empty;
+        check(exactBody.Contains("HostKillMeleeSource.ShouldResolve(")
+            && exactBody.Contains("HostKillMeleeSource.Choose(")
+            && exactBody.Contains("CardAttribution.Melee(")
+            && !exactBody.Contains("source: default"),
+            "melee exact card: QueueHostExactCard resolves a local melee kill from the GearMelee slot instead of writing source: default");
+        int hostStart = tracker.IndexOf("internal static void OnHostKill(HostKillEvent e)", StringComparison.Ordinal);
+        int hostEnd = hostStart >= 0 ? tracker.IndexOf("private static void QueueHostExactCard", hostStart, StringComparison.Ordinal) : -1;
+        string hostBody = hostStart >= 0 && hostEnd > hostStart ? tracker.Substring(hostStart, hostEnd - hostStart) : string.Empty;
+        check(hostBody.Contains("HostKillOutcome.OtherAttribution") && hostBody.Contains("if (!verdict.Counted) return;")
+            && hostBody.Contains("else QueueHostExactCard(e, verdict);"),
+            "melee exact card: another player's attribution and uncounted events never reach the melee exact-card path");
+        int meleeStart = attribution.IndexOf("internal static GearCredit Melee(", StringComparison.Ordinal);
+        int meleeEnd = meleeStart >= 0 ? attribution.IndexOf("internal static GearCredit Capture", meleeStart, StringComparison.Ordinal) : -1;
+        string meleeBody = meleeStart >= 0 && meleeEnd > meleeStart ? attribution.Substring(meleeStart, meleeEnd - meleeStart) : string.Empty;
+        check(meleeBody.Contains("InventorySlot.GearMelee") && meleeBody.Contains("Credit(GearOrigin.Melee, item)")
+            && !meleeBody.Contains("Active"),
+            "melee exact card: CardAttribution.Melee reads only the local player's GearMelee slot and its checksum, never the held weapon");
+
+        Type meleePolicyType = typeof(GearIconTests).Assembly.GetType("HawChow.GTFOKillFeed.HostKillMeleeSource", false);
+        MethodInfo shouldResolve = meleePolicyType?.GetMethod("ShouldResolve", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+        MethodInfo chooseSource = meleePolicyType?.GetMethod("Choose", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+        check(meleePolicyType != null && shouldResolve != null && chooseSource != null,
+            "melee exact card: host-authoritative melee source policy exists for the exact-card path");
+        if (shouldResolve != null && chooseSource != null)
+        {
+            Func<byte, bool, GearOrigin, bool> resolve = (cause, local, origin) =>
+                (bool)shouldResolve.Invoke(null, new object[] { cause, local, origin });
+            Func<GearCredit, GearCredit, GearCredit> pick = (replacedSource, slotSource) =>
+                (GearCredit)chooseSource.Invoke(null, new object[] { replacedSource, slotSource });
+            var hitMelee = new GearCredit(GearOrigin.Melee, "矛", 0xAAAABBBBu, @"C:\icons\spear.png");
+            var heldGun = new GearCredit(GearOrigin.Primary, "突击步枪", 0xCCCCDDDDu, @"C:\icons\rifle.png");
+            var slotMelee = new GearCredit(GearOrigin.Melee, "矛", 0xAAAABBBBu, @"C:\icons\spear.png");
+            check(resolve(2, true, GearOrigin.Unknown) && resolve(2, true, GearOrigin.Melee)
+                && !resolve(1, true, GearOrigin.Unknown) && !resolve(3, true, GearOrigin.Unknown)
+                && !resolve(2, false, GearOrigin.Unknown) && !resolve(2, true, GearOrigin.Primary),
+                "melee exact card: only a local cause=Melee kill with no conflicting weapon evidence resolves the GearMelee slot");
+            GearCredit keptSnapshot = pick(hitMelee, heldGun);
+            GearCredit readSlot = pick(default, slotMelee);
+            GearCredit unknownSource = pick(default, default);
+            GearCredit gunAsMelee = pick(default, heldGun);
+            check(keptSnapshot.GearChecksum == 0xAAAABBBBu && keptSnapshot.Name == "矛" && keptSnapshot.IconPath == @"C:\icons\spear.png"
+                && readSlot.GearChecksum == 0xAAAABBBBu && readSlot.Name == "矛" && readSlot.IconKey == "gear-AAAABBBB"
+                && unknownSource.Origin == GearOrigin.Unknown && unknownSource.IconKey == null
+                && gunAsMelee.Origin == GearOrigin.Unknown && gunAsMelee.GearChecksum == 0u,
+                "melee exact card: a captured hit snapshot wins, a missing GearMelee read stays Unknown, and the held gun can never stand in for melee");
+            var categoryOnly = new GearCredit(GearOrigin.Melee);
+            var styledNoKey = new GearCredit(GearOrigin.Melee, "矛 <color=#FF4005>[TR]</color>");
+            var slotStyledMelee = new GearCredit(GearOrigin.Melee, "矛 <color=#00A555>[TR]</color>", 0xAAAABBBBu, @"C:\icons\spear.png");
+            var otherMelee = new GearCredit(GearOrigin.Melee, "锤", 0xBBBBCCCCu, @"C:\icons\hammer.png");
+            var replacedGun = new GearCredit(GearOrigin.Primary, "突击步枪", 0xCCCCDDDDu, @"C:\icons\rifle.png");
+            GearCredit filledCategory = pick(categoryOnly, slotMelee);
+            GearCredit filledStyled = pick(styledNoKey, slotStyledMelee);
+            GearCredit keptKeyed = pick(hitMelee, otherMelee);
+            GearCredit blockedDifferent = pick(styledNoKey, otherMelee);
+            GearCredit blockedGun = pick(categoryOnly, heldGun);
+            GearCredit preservedWrongType = pick(replacedGun, slotMelee);
+            check(filledCategory.GearChecksum == 0xAAAABBBBu && filledCategory.IconKey == "gear-AAAABBBB" && filledCategory.Name == "矛"
+                && filledStyled.GearChecksum == 0xAAAABBBBu && filledStyled.IconKey == "gear-AAAABBBB"
+                && filledStyled.Name == "矛 [TR]" && filledStyled.StyledName != null
+                && filledStyled.StyledName.Runs.Length == 2 && filledStyled.StyledName.Runs[1].Rgba == 0xFF4005FFu
+                && keptKeyed.GearChecksum == 0xAAAABBBBu && keptKeyed.Name == "矛" && keptKeyed.IconPath == @"C:\icons\spear.png"
+                && blockedDifferent.Name == "矛 [TR]" && blockedDifferent.GearChecksum == 0u && blockedDifferent.IconKey == null
+                && blockedGun.Origin == GearOrigin.Melee && blockedGun.IconKey == null
+                && preservedWrongType.Origin == GearOrigin.Primary && preservedWrongType.GearChecksum == 0xCCCCDDDDu
+                && preservedWrongType.Name == "突击步枪",
+                "melee exact card: a category-only or same-name keyless snapshot is completed from the reliable GearMelee slot, preserving its name/style, while a keyed identity or different/wrong-type/held weapon is never overwritten");
+        }
+        MethodInfo preferChecksum = meleePolicyType?.GetMethod("PreferChecksum", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+        check(preferChecksum != null,
+            "melee exact card: same-backpack GearIDRange checksum preference exists for the melee slot");
+        if (preferChecksum != null)
+        {
+            Func<uint, uint, uint> prefer = (itemChecksum, rangeChecksum) =>
+                (uint)preferChecksum.Invoke(null, new object[] { itemChecksum, rangeChecksum });
+            check(prefer(0x1111u, 0x2222u) == 0x1111u && prefer(0u, 0x2222u) == 0x2222u
+                && prefer(0x1111u, 0u) == 0x1111u && prefer(0u, 0u) == 0u,
+                "melee exact card: item checksum wins when readable, zero item checksum falls back to the same backpack range checksum");
+        }
+        check(meleeBody.Contains("GearIconApi.Checksum(item)") && meleeBody.Contains("bp?.GearIDRange")
+            && meleeBody.Contains("GearIconApi.Checksum(range)") && meleeBody.Contains("HostKillMeleeSource.PreferChecksum(")
+            && meleeBody.Contains("GearIconApi.RequestIcon(range)")
+            && !meleeBody.Contains("if (item != null) return Credit(GearOrigin.Melee, item);"),
+            "melee exact card: CardAttribution.Melee keeps the item name/style but falls back to the same backpack GearIDRange checksum when the item checksum is zero");
+
+        var meleeEvidence = new KillEvidence(new GearCredit(GearOrigin.Melee, "矛", 0xAAAABBBBu, @"C:\icons\spear.png"), false);
+        var meleeQueue = new KillCardQueue();
+        bool meleeEstQueued = meleeQueue.Enqueue(new KillCard(KillKind.Normal, KillTier.Minor, "小白", 10f, 20f, 1f,
+            source: meleeEvidence.Source, estimated: true, ticket: meleeEvidence), 1f, 2.6f, 0.45f, 6);
+        var meleeExact = new GearCredit(GearOrigin.Melee, "矛", 0xAAAABBBBu, @"C:\icons\spear.png");
+        bool meleeExactQueued = meleeQueue.Enqueue(new KillCard(KillKind.Normal, KillTier.Minor, "小白", 10f, 20f, 2f,
+            source: meleeExact, ticket: meleeEvidence, authorityCard: true), 2f, 2.6f, 0.45f, 6);
+        VisibleKillCard[] meleeReplaced = meleeQueue.Snapshot(2f, 2.6f, 0.45f, 6);
+        check(meleeEstQueued && meleeExactQueued && meleeReplaced.Length == 1 && !meleeReplaced[0].Card.Estimated
+            && meleeReplaced[0].Card.CreatedAt == 1f
+            && meleeReplaced[0].Card.Source.Origin == GearOrigin.Melee
+            && meleeReplaced[0].Card.Source.Name == "矛"
+            && meleeReplaced[0].Card.Source.GearChecksum == 0xAAAABBBBu
+            && meleeReplaced[0].Card.Source.IconKey == "gear-AAAABBBB"
+            && meleeReplaced[0].Card.Source.IconPath == @"C:\icons\spear.png",
+            "melee exact card: in-place estimate replacement keeps the determined melee gear name/checksum/icon and original time");
+
+        var unknownEvidence = new KillEvidence(new GearCredit(GearOrigin.Melee, "矛", 0xAAAABBBBu, @"C:\icons\spear.png"), false);
+        var unknownQueue = new KillCardQueue();
+        unknownQueue.Enqueue(new KillCard(KillKind.Normal, KillTier.Minor, "小白", 10f, 20f, 1f,
+            source: unknownEvidence.Source, estimated: true, ticket: unknownEvidence), 1f, 2.6f, 0.45f, 6);
+        unknownQueue.Enqueue(new KillCard(KillKind.Normal, KillTier.Minor, "小白", 10f, 20f, 2f,
+            ticket: unknownEvidence, authorityCard: true), 2f, 2.6f, 0.45f, 6);
+        check(unknownQueue.Snapshot(2f, 2.6f, 0.45f, 6)[0].Card.Source.Origin == GearOrigin.Unknown,
+            "melee exact card: an authority card with no proven source still stays Unknown instead of copying an estimate weapon");
     }
 }

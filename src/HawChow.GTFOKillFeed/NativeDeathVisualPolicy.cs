@@ -3,6 +3,7 @@ using System;
 namespace HawChow.GTFOKillFeed;
 
 // The death iterator is an exact native visual event; never suppress ordinary hit paths or game state.
+internal enum NativeDeathWrapperOutcome { Retained = 0, Accepted = 1, Blocked = 2 }
 internal static class NativeDeathVisualPolicy
 {
     internal static bool Begin(bool firstState, bool yielded, bool wrapperOrigin, bool ownerProven, bool enabled)
@@ -27,7 +28,7 @@ internal static class NativeDeathVisualPolicy
 
 
 // Trace only the decision categories, never coordinates, player IDs, or actual game data.
-internal enum NativeDeathTraceReason { WrapperAccepted,WrapperRetained,FirstYield,OwnerRejected,ChannelDisabled,ImagesRejected,ScopeLimit,WrapperReceiptRejected,CustomRejected,ScopeAccepted,FirstFrameKept,CoroutineMissing,CoroutineChanged,ScopeChanged,DrawableExpired,MaskApplied,MaskFailed,Completed,SubmitChannel,SubmitIcon,SubmitProjection,SubmitDropped,SubmitAccepted,Max }
+internal enum NativeDeathTraceReason { WrapperAccepted,WrapperRetained,WrapperBlocked,FirstYield,OwnerRejected,ChannelDisabled,ImagesRejected,ScopeLimit,WrapperReceiptRejected,CustomRejected,ScopeAccepted,FirstFrameKept,CoroutineMissing,CoroutineChanged,ScopeChanged,DrawableExpired,MaskApplied,MaskFailed,Completed,SubmitChannel,SubmitIcon,SubmitProjection,SubmitDropped,SubmitAccepted,Max }
 internal sealed class NativeDeathTraceBudget
 {
     private readonly byte[] perReason=new byte[(int)NativeDeathTraceReason.Max];

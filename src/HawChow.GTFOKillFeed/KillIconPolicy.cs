@@ -75,9 +75,6 @@ internal static class KillIconPolicy
         return KillIconDisplay.Head;
     }
 
-    internal static string DisplayToken(KillIconDisplay display)
-        => display == KillIconDisplay.Card ? DisplayCard : DisplayHead;
-
     internal static bool UsesHeadIcons(KillIconDisplay display) => display == KillIconDisplay.Head;
 
     internal static float Lifetime(float configured)

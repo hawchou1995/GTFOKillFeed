@@ -116,39 +116,61 @@ internal static class DamageNumbers
     }
     internal static void Draw()
     {
-        if (!Plugin.ShowDamageNumbers.Value || Active.Count == 0) return;
+        if (Active.Count == 0 || !Plugin.ShowDamageNumbers.Value) return;
         float opacity = FeedbackPolicy.NumberOpacity(Plugin.DamageNumberOpacity != null ? Plugin.DamageNumberOpacity.Value : FeedbackPolicy.DefaultNumberOpacity);
         // Opacity 0 must submit nothing at all: no outline pass, no text pass.
         if (opacity <= 0f) return;
+        // One read of the clock, the screen and every live switch per Repaint. A saved cfg still repaints numbers
+        // already on screen on the next frame; N numbers no longer repeat the same native/config reads per item.
+        float now = Time.unscaledTime;
+        int screenWidth = Screen.width, screenHeight = Screen.height;
+        float resolution = Mathf.Clamp(screenHeight / 1080f, 0.75f, 1.6f);
         var camera = CameraManager.GetCurrentCamera();
         if (_style == null) _style = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontStyle = FontStyle.Bold, clipping = TextClipping.Overflow, richText = false };
         float weight = FeedbackPolicy.NumberWeight(Plugin.DamageNumberFontWeight != null ? Plugin.DamageNumberFontWeight.Value : FeedbackPolicy.DefaultNumberWeight);
         _style.fontStyle = FeedbackPolicy.NumberUsesBold(weight) ? FontStyle.Bold : FontStyle.Normal;
-        float resolution = Mathf.Clamp(Screen.height / 1080f, 0.75f, 1.6f);
         float lifetime = FeedbackPolicy.Clamp(Plugin.DamageNumberLifetime.Value, 0.35f, 1.2f, FeedbackPolicy.NumberLifetime);
+        float numberSize = Plugin.DamageNumberSize.Value;
+        // DamageNumbers/ApproachEffect, read live so a saved cfg repaints numbers already on screen:
+        // false (the default) keeps the first shipped drift-only trajectory, true flies at the viewer.
+        bool approachEffect = Plugin.DamageNumberApproachEffect != null && Plugin.DamageNumberApproachEffect.Value;
+        bool prismaticEnabled = DamageFx.PrismaticEnabled();
+        float prismaticThreshold = DamageFx.PrismaticThreshold();
+        bool tiersEnabled = DamageFx.TiersEnabled();
+        DamageTier tier = DamageFx.Tier();
+        Color tierColor = DamageFx.TierColor(tier);
+        float outlineStrength = DamageFxPolicy.OutlineStrength(tier);
+        float outline = FeedbackPolicy.NumberOutlineRadius(weight) * resolution;
+        int thickenPasses = FeedbackPolicy.NumberThickenPasses(weight);
+        float thickenRadius = FeedbackPolicy.NumberThickenRadius(weight) * resolution;
+        float splitGap = DamageNumberPaint.SplitGap(resolution);
+        float haloRadius = DamageFxPolicy.FoilRimHaloRadius * resolution;
+        StaggerHitPolicy.TriggerInk(out float triggerRed, out float triggerGreen, out float triggerBlue);
+        // The prismatic phase and the weakspot colour are resolved on first use, so plain numbers never pay for them.
+        bool havePhase = false;
+        float phase = 0f;
+        bool haveWeakspotColor = false;
+        Color weakspotColor = default;
         Color previous = GUI.color;
         try
         {
             foreach (var number in Active)
             {
-                float age = Time.unscaledTime - number.At;
+                float age = now - number.At;
                 if (age < 0 || age >= lifetime) continue;
                 Vector3 screen;
-                if (number.Preview) screen = new Vector3(Screen.width * 0.5f + number.World.x * resolution, Screen.height * 0.5f, 1f);
+                if (number.Preview) screen = new Vector3(screenWidth * 0.5f + number.World.x * resolution, screenHeight * 0.5f, 1f);
                 else
                 {
                     if (camera == null) continue;
                     screen = camera.WorldToScreenPoint(number.World);
                     if (screen.z <= 0.05f) continue;
-                    screen.y = Screen.height - screen.y;
+                    screen.y = screenHeight - screen.y;
                 }
-                if (screen.x < 0 || screen.x > Screen.width || screen.y < 0 || screen.y > Screen.height) continue;
+                if (screen.x < 0 || screen.x > screenWidth || screen.y < 0 || screen.y > screenHeight) continue;
                 // The single production prismatic decision: the per-hit threshold AND DamageFx/PrismaticEnabled.
                 // Either switch off means the number is drawn exactly like a plain one (still tier-tinted).
-                bool prismatic = DamageFx.IsPrismatic(number.Damage);
-                // DamageNumbers/ApproachEffect, read live so a saved cfg repaints numbers already on screen:
-                // false (the default) keeps the first shipped drift-only trajectory, true flies at the viewer.
-                bool approachEffect = Plugin.DamageNumberApproachEffect != null && Plugin.DamageNumberApproachEffect.Value;
+                bool prismatic = DamageFxPolicy.IsPrismatic(number.Damage, prismaticThreshold, prismaticEnabled);
                 // The whole placement (glyph size, drift, flight, alpha) is computed by ONE pure policy call
                 // that the locked prismatic tests drive with the same inputs (review A5). Nothing about the
                 // flight is re-derived here, so a test can no longer pass against its own copy of the maths.
@@ -157,27 +179,27 @@ internal static class DamageNumbers
                 //  - every other number: a random line that crosses the body (slightly below the eyes)
                 //    and keeps going past it, so it reads as passing through the player.
                 FeedbackPolicy.NumberPose(prismatic, approachEffect, number.FlySeed, number.Side, age, lifetime, opacity,
-                    screen.x, screen.y, Screen.width, Screen.height, resolution, number.Kind,
-                    Plugin.DamageNumberSize.Value, out float x, out float y, out float size, out float alpha,
+                    screen.x, screen.y, screenWidth, screenHeight, resolution, number.Kind,
+                    numberSize, out float x, out float y, out float size, out float alpha,
                     out _, out _);
                 _style.fontSize = Mathf.RoundToInt(size);
                 var rect = new Rect(x - 100f * resolution, y - size, 200f * resolution, size * 2f);
-                DamageTier tier = DamageFx.Tier();
                 // DamageFx/PrismaticEnabled, DamageFx/TiersEnabled and DamageNumbers/ApproachEffect are three
                 // independent switches; where they meet is asserted as one pure policy call.
-                DamageFxPolicy.NumberPaintPlan paint = DamageFxPolicy.Paint(prismatic, DamageFx.TiersEnabled(), tier);
+                DamageFxPolicy.NumberPaintPlan paint = DamageFxPolicy.Paint(prismatic, tiersEnabled, tier);
                 Color plainOutline = new Color(0.035f, 0.04f, 0.045f, alpha);
                 if (paint.TierInk)
-                {
-                    Color tierTint = DamageFx.TierColor(tier);
-                    plainOutline = new Color(tierTint.r, tierTint.g, tierTint.b, alpha * DamageFxPolicy.OutlineStrength(tier));
-                }
-                float outline = FeedbackPolicy.NumberOutlineRadius(weight) * resolution;
+                    plainOutline = new Color(tierColor.r, tierColor.g, tierColor.b, alpha * outlineStrength);
                 // Prismatic numbers are drawn as holographic foil, not as a recoloured glyph: the eight
                 // rim passes each take a different pastel hue (the foil edge), one extra pass is a
                 // rotating white-hot emboss highlight, and the body is a near-white pastel core whose
                 // brightness follows the shimmer. Cost: the same eight rim labels plus one emboss.
-                float foilPhase = paint.Foil ? DamageFxPolicy.WrapPhase(DamageFx.Phase() + number.Side * 0.01f) : 0f;
+                float foilPhase = 0f;
+                if (paint.Foil)
+                {
+                    if (!havePhase) { phase = DamageFxPolicy.PhaseFor(now); havePhase = true; }
+                    foilPhase = DamageFxPolicy.WrapPhase(phase + number.Side * 0.01f);
+                }
                 // Foil numbers get two rim rings - the 1.6 px core rim plus a wider, dimmer halo - so the
                 // eight pastel hues actually read as a foil edge at HUD sizes instead of a one-pixel fringe.
                 // Plain numbers (foil switched off, or below the threshold) keep the single dark/tier ring.
@@ -200,8 +222,12 @@ internal static class DamageNumbers
                 // A tier replaces the body colour of EVERY number - normal, weakspot and armour alike -
                 // so the whole damage readout switches to one tier palette. Weakspot and armour are
                 // still told apart by their "!" / "[ ]" decoration and their different font scale.
-                else if (paint.TierInk) color = DamageFx.TierColor(tier);
-                else if (number.Kind == HitKind.Weakspot) color = ResolveWeakspotColor();
+                else if (paint.TierInk) color = tierColor;
+                else if (number.Kind == HitKind.Weakspot)
+                {
+                    if (!haveWeakspotColor) { weakspotColor = ResolveWeakspotColor(); haveWeakspotColor = true; }
+                    color = weakspotColor;
+                }
                 else if (number.Kind == HitKind.Armor) color = new Color(0.65f, 0.72f, 0.77f);
                 else color = KillHud.Ink;
                 // The body ink this number would have had WITHOUT the stagger proof, with the alpha it is really drawn at:
@@ -223,12 +249,12 @@ internal static class DamageNumbers
                 plan.GreenText = hasGreen ? greenText : null;
                 plan.MainWidth = hasMain ? Measure(mainText) : 0f;
                 plan.GreenWidth = hasGreen ? Measure(greenText) : 0f;
-                plan.SplitGap = DamageNumberPaint.SplitGap(resolution);
+                plan.SplitGap = splitGap;
                 plan.Foil = paint.Foil;
                 plan.FoilRim = paint.FoilRim;
                 plan.Rings = rings;
                 plan.OutlineRadius = outline;
-                plan.HaloRadius = DamageFxPolicy.FoilRimHaloRadius * resolution;
+                plan.HaloRadius = haloRadius;
                 plan.RimAlpha = DamageFxPolicy.FoilRimAlpha;
                 plan.HaloAlpha = DamageFxPolicy.FoilRimHaloAlpha;
                 plan.FoilPhase = foilPhase;
@@ -244,13 +270,15 @@ internal static class DamageNumbers
                 // The green body takes the SAME effective alpha again (never an opaque 1f), so a weakspot colour that
                 // carries alpha<1 and a globally half-transparent number keep the alpha they already had.
                 plan.TriggerAlpha = FeedbackPolicy.NumberTextAlpha(color.a, alpha);
-                StaggerHitPolicy.TriggerInk(out plan.TriggerRed, out plan.TriggerGreen, out plan.TriggerBlue);
+                plan.TriggerRed = triggerRed;
+                plan.TriggerGreen = triggerGreen;
+                plan.TriggerBlue = triggerBlue;
                 DamageFxPolicy.FoilEmbossOffset(foilPhase, out float embossX, out float embossY);
                 plan.EmbossX = embossX * resolution;
                 plan.EmbossY = embossY * resolution;
                 plan.EmbossAlpha = DamageFxPolicy.FoilEmbossAlpha;
-                plan.ThickenPasses = FeedbackPolicy.NumberThickenPasses(weight);
-                plan.ThickenRadius = FeedbackPolicy.NumberThickenRadius(weight) * resolution;
+                plan.ThickenPasses = thickenPasses;
+                plan.ThickenRadius = thickenRadius;
                 DamageNumberPaint.Emit(in plan, SubmitPass);
             }
         }

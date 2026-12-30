@@ -298,8 +298,7 @@ internal static class KillCounterTests
             && competingDouble.Get(KillTier.Minor) == 0,
             "a competing source stays revoked when the duplicate death notification arrives without that flag");
 
-        DirectoryInfo root = new DirectoryInfo(AppContext.BaseDirectory);
-        while (root != null && !File.Exists(Path.Combine(root.FullName, "GTFOKillFeed.csproj"))) root = root.Parent;
+        DirectoryInfo root = SourceLayout.SourceDir();
         if (root == null) throw new InvalidOperationException("counter source root missing");
         string tracker = File.ReadAllText(Path.Combine(root.FullName, "KillTracker.cs"));
         int build = tracker.IndexOf("KillPresentation presentation = KillPresentationPolicy.Build", StringComparison.Ordinal);

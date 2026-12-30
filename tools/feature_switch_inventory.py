@@ -16,7 +16,7 @@ DOC = os.path.join(REPO, "docs", "FEATURE-SWITCHES.md")
 BEGIN = "<!-- BEGIN:generated-keys -->"
 END = "<!-- END:generated-keys -->"
 
-LITERAL = re.compile(r'Bind\("([^"]+)", "([^"]+)",\s*(?:defaultValue:\s*)?([^,]+),', re.S)
+LITERAL = re.compile(r'Bind\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*(?:defaultValue:\s*)?([^,]+),', re.S)
 CONSTANT = re.compile(r'Bind\("([A-Za-z]+)", SoundConfigPlan\.([A-Za-z0-9_]+),\s*([^,]+),', re.S)
 DEFAULT_ALIASES = {
     "KillViewPolicy.DefaultCardEnabled": "true",

@@ -201,27 +201,28 @@ internal static class KillIconHud
         if (!KillViewPolicy.HeadVisible(headEnabled, gameVisible: true, cameraReady: camera != null)) return;
         // One candidate collection per frame, shared by every slot.
         _occluderCount = KillIconOccluders.Collect(camera, Occluders, out _occludersComplete);
+        // Frame-constant reads stay outside the slot loop: screen size, lifetime and opacity are the same for every slot.
         float now = Time.unscaledTime;
+        int screenWidth = Screen.width, screenHeight = Screen.height;
         float lifetime = KillIconPolicy.Lifetime(Plugin.KillIconLifetime != null ? Plugin.KillIconLifetime.Value : KillIconPolicy.DefaultLifetimeSeconds);
-        float resolution = Mathf.Clamp(Screen.height / 1080f, 0.75f, 1.6f);
+        float opacity = Plugin.KillIconHeadOpacity != null ? Plugin.KillIconHeadOpacity.Value : KillViewPolicy.DefaultOpacity;
+        float resolution = Mathf.Clamp(screenHeight / 1080f, 0.75f, 1.6f);
         float size = KillIconPolicy.Size(Plugin.IconSize != null ? Plugin.IconSize.Value : 46f) * resolution;
         float badge = KillIconPolicy.BadgeSize(size);
         float badgeGap = KillIconPolicy.BadgeGap(size);
         Color previous = GUI.color;
         try
         {
-            for (int i = 0; i < Queue.RealCount; i++) DrawSlot(Queue.RealAt(i), camera, now, lifetime, size, badge, badgeGap);
-            for (int i = 0; i < Queue.PreviewCount; i++) DrawSlot(Queue.PreviewAt(i), camera, now, lifetime, size, badge, badgeGap);
+            for (int i = 0; i < Queue.RealCount; i++) DrawSlot(Queue.RealAt(i), camera, now, lifetime, size, badge, badgeGap, opacity, screenWidth, screenHeight);
+            for (int i = 0; i < Queue.PreviewCount; i++) DrawSlot(Queue.PreviewAt(i), camera, now, lifetime, size, badge, badgeGap, opacity, screenWidth, screenHeight);
         }
         finally { GUI.color = previous; }
     }
 
-    private static void DrawSlot(in KillIconSlot slot, Camera camera, float now, float lifetime, float size, float badge, float badgeGap)
+    private static void DrawSlot(in KillIconSlot slot, Camera camera, float now, float lifetime, float size, float badge, float badgeGap, float opacity, int screenWidth, int screenHeight)
     {
         // The configured opacity is multiplied into the lifecycle fade exactly once.
-        float alpha = KillViewPolicy.CompositeAlpha(
-            KillIconPolicy.Alpha(now - slot.At, lifetime),
-            Plugin.KillIconHeadOpacity != null ? Plugin.KillIconHeadOpacity.Value : KillViewPolicy.DefaultOpacity);
+        float alpha = KillViewPolicy.CompositeAlpha(KillIconPolicy.Alpha(now - slot.At, lifetime), opacity);
         if (alpha <= 0f) return;
         Texture2D texture = TextureFor(slot.Tier);
         if (texture == null) return;
@@ -229,14 +230,14 @@ internal static class KillIconHud
         Vector3 screen;
         try { screen = camera.WorldToScreenPoint(anchor); }
         catch (Exception) { return; }
-        float top = Screen.height - screen.y;
-        if (!HitMarkerPolicy.IsProjectable(screen.z, screen.x, top, Screen.width, Screen.height, 0f)) return;
+        float top = screenHeight - screen.y;
+        if (!HitMarkerPolicy.IsProjectable(screen.z, screen.x, top, screenWidth, screenHeight, 0f)) return;
         // An incomplete candidate set means the avoidance pass could not see every visible monster
         // this frame; hiding the icon is the safe answer (a card is NOT forced open in its place).
         if (!_occludersComplete) { Hide(slot.Token); return; }
         float badgeExtent = KillIconPolicy.MarkFor(slot.Flight) != FlightMark.None && badge > 1f ? badgeGap + badge : 0f;
         var box = new ScreenBox(screen.x - size * 0.5f, top - size * 0.5f, screen.x + size * 0.5f, top + size * 0.5f + badgeExtent);
-        IconPlacement placement = KillViewPolicy.ResolvePlacement(box, Occluders, _occluderCount, 0f, Screen.height);
+        IconPlacement placement = KillViewPolicy.ResolvePlacement(box, Occluders, _occluderCount, 0f, screenHeight);
         if (placement.Hidden) { Hide(slot.Token); return; }
         var rect = new Rect(box.Left, placement.Top, size, size);
         GUI.color = new Color(1f, 1f, 1f, alpha);

@@ -116,17 +116,68 @@ internal static class CardPresentationTests
         check(totals.Score(270).Breakdown(true).Contains("四杀 +40") && totals.Score(270).KillPoints == 100,
             "fourth kill displays the individual bonus alongside the accumulated points");
         totals.Add(KillTier.Minor, 7, 290); totals.Add(KillTier.Minor, 8, 310);
-        check(totals.Score(310).Total == 220 && totals.Score(2310).Alpha == 0, "score: bonus capped at 50 and pulse expires");
-        totals.Add(KillTier.Minor, 9, 2310);
-        check(totals.Score(2310).KillPoints == 10 && totals.Score(2310).Streak == 1 && totals.Score(2310).HitPoints == 0, "score: two second timeout");
-        totals.ForgetClientLife(1); totals.ScoreHit(1, 2, 20, 18, 100, 2400, false);
-        totals.ScoreHit(1, 2, 18, 18, 100, 2401, false);
-        totals.ScoreHit(1, 2, 18, 18, float.NaN, 2402, true);
-        check(totals.Score(2402).Total == 232, "score: fresh life, real loss only, no immune or invalid points");
-        totals.ScoreHit(1, 2, 18, 17, 1, 4200, false);
-        check(totals.Score(4310).Streak == 0 && totals.Score(4310).Breakdown(true) == "命中 +3", "nonlethal hits cannot extend a kill streak");
+        check(totals.Score(310).Total == 220 && totals.Score(3309).Alpha > 0f && totals.Score(3310).Alpha == 0f,
+            "score: bonus capped at 50 and pulse fades on the shared 3s window boundary");
+        totals.Add(KillTier.Minor, 9, 3310);
+        check(totals.Score(3310).KillPoints == 10 && totals.Score(3310).Streak == 1 && totals.Score(3310).HitPoints == 0,
+            "score: shared window timeout resets the kill chain");
+        totals.ForgetClientLife(1); totals.ScoreHit(1, 2, 20, 18, 100, 3410, false);
+        totals.ScoreHit(1, 2, 18, 18, 100, 3411, false);
+        totals.ScoreHit(1, 2, 18, 18, float.NaN, 3412, true);
+        check(totals.Score(3412).Total == 232, "score: fresh life, real loss only, no immune or invalid points");
+        totals.ScoreHit(1, 2, 18, 17, 1, 5200, false);
+        check(totals.Score(6310).Streak == 0 && totals.Score(6310).Breakdown(true) == "命中 +3", "nonlethal hits cannot extend a kill streak");
         totals.Reset(); totals.ScoreHit(1, 2, 20, 0, 20, 2500, true);
         check(totals.Score(2500).Total == 0 && totals.Score(2500).Alpha == 0, "score: expedition reset and no lobby points");
+
+        // Shared combo window: default 3000ms baseline, runtime injectable, hit/fade/kill chain read one value.
+        var window = new KillCounterTotals();
+        window.EnterLevel();
+        window.Add(KillTier.Minor, 20, 0);
+        window.Add(KillTier.Minor, 21, 2500);
+        check(window.Score(2500).KillPoints == 30, "score: a 2.5s gap keeps the kill chain under the 3s baseline");
+        window.Add(KillTier.Minor, 22, 2500 + 2999);
+        check(window.Score(2500 + 2999).KillPoints == 60 && window.Score(2500 + 2999).Streak == 3, "score: 2999ms gap keeps the kill chain (below 3000 boundary)");
+        window.Add(KillTier.Minor, 23, 2500 + 2999 + 3000);
+        check(window.Score(2500 + 2999 + 3000).Total == 70 && window.Score(2500 + 2999 + 3000).KillPoints == 10 && window.Score(2500 + 2999 + 3000).Streak == 1, "score: 3000ms gap resets the kill chain to the 10 point base");
+        var cleared = new KillCounterTotals();
+        cleared.EnterLevel();
+        cleared.Add(KillTier.Minor, 70, 0); cleared.Add(KillTier.Minor, 71, 100);
+        cleared.Reset(); cleared.EnterLevel(); cleared.Add(KillTier.Minor, 72, 200);
+        check(cleared.Score(200).KillPoints == 10 && cleared.Score(200).Total == 10, "score: round reset clears the kill chain back to the base 10 points");
+        int savedWindow = RoundScore.WindowMs;
+        try
+        {
+            RoundScore.WindowMs = 5200;
+            var longReload = new KillCounterTotals();
+            longReload.EnterLevel();
+            longReload.Add(KillTier.Minor, 40, 0);
+            longReload.Add(KillTier.Minor, 41, 5099);
+            check(longReload.Score(5099).KillPoints == 30 && longReload.Score(5099).Streak == 2, "score: injected 5200ms window keeps a 5099ms gap (long reload)");
+            longReload.Add(KillTier.Minor, 42, 5099 + 5200);
+            check(longReload.Score(5099 + 5200).Total == 40 && longReload.Score(5099 + 5200).KillPoints == 10 && longReload.Score(5099 + 5200).Streak == 1,
+                "score: injected 5200ms window resets at exactly 5200ms");
+            check(longReload.Score(5099 + 5200 + 5199).Alpha > 0f && longReload.Score(5099 + 5200 + 5200).Alpha == 0f,
+                "score: fade alpha follows the same injected 5200ms window");
+            var hitChain = new KillCounterTotals();
+            hitChain.EnterLevel();
+            hitChain.Add(KillTier.Minor, 50, 0);
+            hitChain.ScoreHit(50, 2, 20, 18, 20, 2500, false);
+            hitChain.Add(KillTier.Minor, 51, 5500);
+            check(hitChain.Score(5500).Total == 22 && hitChain.Score(5500).KillPoints == 10 && hitChain.Score(5500).HitPoints == 2,
+                "score: hits never extend the kill chain (kill 0 -> hit 2500 -> kill 5500 pays the base 10)");
+            var dynamicWindow = new KillCounterTotals();
+            dynamicWindow.EnterLevel();
+            RoundScore.WindowMs = 3000;
+            dynamicWindow.Add(KillTier.Minor, 60, 0);
+            RoundScore.WindowMs = 5200;
+            dynamicWindow.Add(KillTier.Minor, 61, 4500);
+            check(dynamicWindow.Score(4500).KillPoints == 30, "score: same-round window increase applies at the next kill");
+            RoundScore.WindowMs = 3000;
+            dynamicWindow.Add(KillTier.Minor, 62, 7500);
+            check(dynamicWindow.Score(7500).Total == 40 && dynamicWindow.Score(7500).KillPoints == 10, "score: same-round window decrease resets the next kill chain");
+        }
+        finally { RoundScore.WindowMs = savedWindow; }
 
         var tr = new GearCredit(GearOrigin.Primary, "Malatack LX <color=#FF4005>[TR]</color>");
         check(tr.Name == "Malatack LX [TR]" && tr.StyledName.Runs.Length == 2

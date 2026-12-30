@@ -13,6 +13,16 @@
 
 - `v1.2.27` 增加 `CorpseEngineBindings.cs` 及尸体引擎边界回放；1.2.24 的哈希与验证说明保留在其 tag。
 
+## 1.2.60：从公开源码复现发布 DLL
+
+1.2.60 的公开源码快照与发布包内 DLL 来自同一份已验收源码树：`src/HawChow.GTFOKillFeed/` 70 个生产 `.cs`（新增 `EnemyBar.Layout.cs`、`HawCoreScores.cs`），`src/GTFOKillFeed.csproj` 的 `<Version>` 为 `1.2.60`，嵌入资源仍为 `src/KillFeed.EnemyNames.defaults.json` 与 `src/KillFeed.Audio.*.wav`，公开布局与 1.2.55 相同。
+
+- 发布 DLL：`BepInEx/plugins/GTFOKillFeed/GTFOKillFeed.dll`，1,484,800 字节，SHA256 `CEEADF11D9E571082F22B83FA68DDA33B021FA9312BF46BA0C901E0442A413C7`，FileVersion / AssemblyVersion `1.2.60.0`，BepInPlugin `HawChow.GTFOKillFeed` / `KillFeed` / `1.2.60`。
+- 本次公开树复现环境：.NET SDK 8.0.428、.NET 6 运行时、`-p:GTFO_DIR=<只读 GTFO 目录，含 BepInEx/core 与 BepInEx/interop>`，在仓库外的工作目录运行 `dotnet build <repo>/src/GTFOKillFeed.csproj -c Release`，0 警告 0 错误，产物 SHA256 与发布 DLL 一致。仓库根 `global.json` 仍锁定 6.0.428，未修改；不同 SDK 或其他 interop 集不保证同一哈希。
+- 同一 DLL 的离线回归：`GTFOKillFeed.Smoke` 2498 条断言通过；`GTFOKillFeed.SharedScores` 35/35；`GTFOKillFeed.ConfigSmoke` 141 条断言通过；`GTFOKillFeed.HudReplay` 54 条断言通过；`GTFOKillFeed.CorpseReplay` 48 种切换 / 7 个音频用例通过；`KillFeed.Policy.Tests` 424 通过；`KillFeed.Tests` 427 通过；`KillFeed.IlGuard` `ILGUARD failures=0`。这些是离线策略、回放与编译产物检查，不是游戏内实机验证。
+- 1.2.56 至 1.2.59 没有单独发布，变更并入 1.2.60；标签 `v1.2.60` 对应该版本源码。
+
+
 ## 1.2.27：从公开源码复现实测 DLL
 
 以下是 Windows PowerShell 示例。从仓库根开始，设置 `$env:GTFO_DIR` 指向自己合法持有的 Survival 环境（只读，需有 `BepInEx/core` 和 `BepInEx/interop`）；另准备一个**仓库外**的临时目录。不要安装到游戏、复制 profile 或提交 `bin/`、`obj/`、日志和依赖 DLL。
