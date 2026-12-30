@@ -1267,9 +1267,9 @@ internal static class KillTracker
             IsFlyer(agent), HasArmorLimb(enemy)).Flight;
         string rawName = ResolveEnemyName(agent);
         // 1.2.56: the host event has no weapon identity; a locally proven melee kill resolves its own
-        // GearMelee slot / already captured hit snapshot, every other cause stays Unknown.
+        // GearMelee slot / already captured hit snapshot. Bullet/sentry gear comes from the settled verdict.
         GearOrigin replacedOrigin = verdict.Replaced != null ? verdict.Replaced.Source.Origin : GearOrigin.Unknown;
-        GearCredit source = default;
+        GearCredit source = verdict.CardGear;
         if (HostKillMeleeSource.ShouldResolve(e.Cause, verdict.Counted, replacedOrigin))
             source = HostKillMeleeSource.Choose(verdict.Replaced != null ? verdict.Replaced.Source : default(GearCredit),
                 CardAttribution.Melee(e.KillerLookup));

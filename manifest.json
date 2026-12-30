@@ -1,6 +1,6 @@
 {
   "name": "KillFeed",
-  "version_number": "1.2.60",
+  "version_number": "1.2.61",
   "website_url": "https://github.com/hawchou1995/GTFOKillFeed",
   "description": "GTFO 命中反馈、伤害数字、敌人血条、击杀卡片与击杀计分。依赖 BepInEx 与 HawCore，主机和接收方完成握手且支持新版击杀归属时共用同一份权威判定，旧主机保留本地估算，敌人血量在客机优先读取主机数据、主机直接读取本地原生血量，缺失时回退本地血量。",
   "dependencies": [

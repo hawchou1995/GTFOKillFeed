@@ -48,19 +48,23 @@ internal readonly struct HostKillVerdict
     internal readonly KillTier Tier;
     internal readonly KillEvidence Replaced;
     internal readonly bool Counted;
+    internal readonly GearCredit CardGear;
 
-    internal HostKillVerdict(HostKillOutcome outcome, KillTier tier, KillEvidence replaced, bool counted)
+    internal HostKillVerdict(HostKillOutcome outcome, KillTier tier, KillEvidence replaced, bool counted,
+        GearCredit cardGear = default)
     {
         Outcome = outcome;
         Tier = tier;
         Replaced = replaced;
         Counted = counted;
+        CardGear = cardGear;
     }
 }
 
 // 1.2.56: a host-authoritative local melee kill carries cause=Melee but no weapon identity. It can be
 // resolved only from the local player's own GearMelee slot (or the hit snapshot an estimate already
-// captured), never from the currently held weapon; other causes and other players stay Unknown.
+// captured), never from the currently held weapon. Bullet/sentry gear comes from the settled verdict;
+// other causes and other players stay Unknown.
 internal static class HostKillMeleeSource
 {
     internal const byte CauseMelee = 2; // HawCore HostKillWire.CauseMelee
@@ -168,10 +172,19 @@ internal sealed class HostKillAttribution
 
         KillTier tier = _tierOf != null ? _tierOf(e.MaxHealth) : ClassifyTier(e.MaxHealth);
         long now = _now != null ? _now() : Environment.TickCount64;
-        if (!_counters.SettleHostKill(tier, agentKey, e.GlobalId, now, out KillEvidence replaced))
+        if (!_counters.SettleHostKill(tier, agentKey, e.GlobalId, now, out KillEvidence replaced, out GearCredit settledGear))
             return new HostKillVerdict(HostKillOutcome.DuplicateExact, tier, null, false);
         return new HostKillVerdict(replaced != null ? HostKillOutcome.ReplacedEstimate : HostKillOutcome.LocalExact,
-            tier, replaced, true);
+            tier, replaced, true, HostCardGear(e.Cause, settledGear));
+    }
+
+    // 1.2.56: the host event names only the damage cause (1 bullet, 6 sentry). A mismatched weapon origin
+    // or any other cause never borrows gear identity.
+    private static GearCredit HostCardGear(byte cause, GearCredit gear)
+    {
+        if (cause == 1) return gear.Origin == GearOrigin.Primary || gear.Origin == GearOrigin.Special ? gear : default;
+        if (cause == 6) return gear.Origin == GearOrigin.Sentry ? gear : default;
+        return default;
     }
 
     private static KillTier ClassifyTier(float maxHealth)

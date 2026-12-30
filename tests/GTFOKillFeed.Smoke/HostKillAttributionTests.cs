@@ -45,6 +45,7 @@ internal static class HostKillAttributionTests
         FieldInfo outcomeField = verdictType.GetField("Outcome", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
         FieldInfo replacedField = verdictType.GetField("Replaced", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
         FieldInfo countedField = verdictType.GetField("Counted", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        FieldInfo cardGearField = verdictType.GetField("CardGear", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
         MethodInfo addExact = typeof(KillCounterTotals).GetMethod("Add",
             BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null,
             new[] { typeof(KillTier), typeof(long), typeof(long), typeof(bool).MakeByRefType() }, null);
@@ -64,6 +65,7 @@ internal static class HostKillAttributionTests
         Func<object, string> outcome = v => outcomeField.GetValue(v)?.ToString() ?? "";
         Func<object, KillEvidence> replaced = v => (KillEvidence)replacedField.GetValue(v);
         Func<object, bool> counted = v => (bool)countedField.GetValue(v);
+        Func<object, GearCredit> cardGear = v => cardGearField == null ? default : (GearCredit)cardGearField.GetValue(v);
         Action<object, bool, ulong> cfg = (a, active, lookup) => configure.Invoke(a, new object[] { active, lookup });
         Func<KillCounterTotals, KillTier, long, long, bool> addWithDup = (c, tier, agent, now) =>
         {
@@ -614,6 +616,115 @@ internal static class HostKillAttributionTests
             int holeCount = (detachedField.GetValue(ringHoles) as System.Collections.ICollection)?.Count ?? -1;
             assert(holeCount <= 256,
                 "1.2.55: detached receipts stay bounded at 256 even when consumed entries leave holes in the ring");
+        }
+        // ---- 1.2.61 TOA host-confirmed bullet: preserve the locally observed card weapon ----
+        assert(cardGearField != null,
+            "1.2.61: HostKillVerdict exposes CardGear for non-host host-confirmed cards");
+        if (cardGearField != null)
+        {
+            Func<KillCounterTotals, Func<ushort, long>, long, object> makeAt = (counters, keyOf, now) =>
+                attrCtor.Invoke(new object[] { counters, keyOf, (Func<long>)(() => now) });
+            var primary = new GearCredit(GearOrigin.Primary, "TOA 突击步枪 [TR]", 0x1234ABCDu, @"C:\icons\toa-rifle.png");
+            var special = new GearCredit(GearOrigin.Special, "TOA 特种武器 [TR]", 0x00C0FFEEu, @"C:\icons\toa-special.png");
+            Func<GearCredit, GearCredit, bool> sameGear = (a, b) =>
+                a.Origin == b.Origin && a.Name == b.Name && a.GearChecksum == b.GearChecksum
+                && a.IconKey == b.IconKey && a.IconPath == b.IconPath;
+
+            // Observed lethal hit (health 3.96, dealt 4.01) without any local ConfirmClientDeath.
+            var toa = new KillCounterTotals(); toa.EnterLevel();
+            object toaAttr = makeAt(toa, id => id == 32781 ? 32781L : 0L, 1000);
+            cfg(toaAttr, false, Local);
+            assert(toa.ObserveClientHit(32781L, 32781L, 32781, 1000, 3.96f, 4.01f, new object(), primary),
+                "1.2.61: TOA client hit on the same life (32781, health 3.96, dealt 4.01) becomes a lethal candidate");
+            object toaVerdict = doAccept(new[] { toaAttr, ev(1261L, 1L, 32781, Local, 20f, (byte)1, false, (sbyte)0, true) });
+            GearCredit toaGear = cardGear(toaVerdict);
+            assert(outcome(toaVerdict).Contains("LocalExact") && counted(toaVerdict) && replaced(toaVerdict) == null
+                && sameGear(toaGear, primary)
+                && toa.Get(KillTier.Minor) == 1 && toa.Score(1000).KillPoints == 10 && toa.Score(1000).Total == 10,
+                "1.2.61: non-host host-confirmed bullet keeps the observed primary weapon name/icon key, Replaced=null, and credits/score once before ConfirmClientDeath");
+            bool toaLate = toa.ConfirmClientDeath(32781L, 32781L, 32781, 1100, KillTier.Minor, false);
+            assert(!toaLate && toa.Get(KillTier.Minor) == 1 && toa.Score(1000).KillPoints == 10,
+                "1.2.61: a late ConfirmClientDeath after the host confirmation cannot credit the same life again");
+
+            // Special origin observed gear also survives host confirmation.
+            var specialCase = new KillCounterTotals(); specialCase.EnterLevel();
+            object specialAttr = makeAt(specialCase, id => id == 32782 ? 32782L : 0L, 1000);
+            cfg(specialAttr, false, Local);
+            specialCase.ObserveClientHit(32782L, 32782L, 32782, 1000, 3.96f, 4.01f, new object(), special);
+            object specialVerdict = doAccept(new[] { specialAttr, ev(1262L, 1L, 32782, Local, 20f, (byte)1, false, (sbyte)0, true) });
+            assert(outcome(specialVerdict).Contains("LocalExact") && counted(specialVerdict)
+                && sameGear(cardGear(specialVerdict), special),
+                "1.2.61: a locally observed Special weapon is preserved on the host-confirmed bullet card too");
+
+            // Existing estimate upgraded in place: replaced evidence and its weapon carry, score stays single.
+            var upgraded = new KillCounterTotals(); upgraded.EnterLevel();
+            object upgradedAttr = makeAt(upgraded, id => id == 32783 ? 32783L : 0L, 1040);
+            cfg(upgradedAttr, false, Local);
+            upgraded.ObserveClientHit(32783L, 32783L, 32783, 1000, 3.96f, 4.01f, new object(), primary);
+            assert(upgraded.ConfirmClientDeath(32783L, 32783L, 32783, 1030, KillTier.Minor, false, out KillEvidence upgradeTicket),
+                "1.2.61: setup for upgrading an existing local estimate");
+            int beforeUpgrade = upgraded.Score(1030).KillPoints;
+            object upgradedVerdict = doAccept(new[] { upgradedAttr, ev(1263L, 1L, 32783, Local, 20f, (byte)1, false, (sbyte)0, true) });
+            assert(outcome(upgradedVerdict).Contains("ReplacedEstimate") && counted(upgradedVerdict)
+                && ReferenceEquals(replaced(upgradedVerdict), upgradeTicket)
+                && sameGear(cardGear(upgradedVerdict), primary)
+                && beforeUpgrade == 10 && upgraded.Score(1040).KillPoints == beforeUpgrade,
+                "1.2.61: an existing estimate is upgraded with its original weapon gear and never scored twice");
+
+            // Expired lethal anchor (>750 ms) carries no stale gear onto the authority card.
+            var expired = new KillCounterTotals(); expired.EnterLevel();
+            object expiredAttr = makeAt(expired, id => id == 32784 ? 32784L : 0L, 1751);
+            cfg(expiredAttr, false, Local);
+            expired.ObserveClientHit(32784L, 32784L, 32784, 1000, 3.96f, 4.01f, new object(), primary);
+            object expiredVerdict = doAccept(new[] { expiredAttr, ev(1264L, 1L, 32784, Local, 20f, (byte)1, false, (sbyte)0, true) });
+            GearCredit expiredGear = cardGear(expiredVerdict);
+            assert(counted(expiredVerdict) && expiredGear.Origin == GearOrigin.Unknown
+                && string.IsNullOrEmpty(expiredGear.Name) && expiredGear.GearChecksum == 0u && expiredGear.IconKey == null,
+                "1.2.61: an observed weapon older than 750 ms is not reused for the host-confirmed card");
+
+            // Other causes never cross-use the observed bullet gear.
+            for (int ci = 0; ci < 2; ci++)
+            {
+                byte cause = (byte)(ci == 0 ? 3 : 4);
+                var otherCause = new KillCounterTotals(); otherCause.EnterLevel();
+                object causeAttr = makeAt(otherCause, id => id == 32785 ? 32785L : 0L, 1000);
+                cfg(causeAttr, false, Local);
+                otherCause.ObserveClientHit(32785L, 32785L, 32785, 1000, 3.96f, 4.01f, new object(), primary);
+                object causeVerdict = doAccept(new[] { causeAttr, ev(1265L, 1L, 32785, Local, 20f, cause, false, (sbyte)0, true) });
+                GearCredit causeGear = cardGear(causeVerdict);
+                assert(counted(causeVerdict) && causeGear.Origin == GearOrigin.Unknown && string.IsNullOrEmpty(causeGear.Name)
+                    && causeGear.GearChecksum == 0u && causeGear.IconKey == null,
+                    "1.2.61: host cause=" + cause + " never reuses the observed bullet weapon");
+            }
+
+            // Teammate attribution never carries or credits the local observed gear.
+            var mate = new KillCounterTotals(); mate.EnterLevel();
+            object mateAttr = makeAt(mate, id => id == 32786 ? 32786L : 0L, 1000);
+            cfg(mateAttr, false, Local);
+            mate.ObserveClientHit(32786L, 32786L, 32786, 1000, 3.96f, 4.01f, new object(), primary);
+            object mateVerdict = doAccept(new[] { mateAttr, ev(1266L, 1L, 32786, Other, 20f, (byte)1, false, (sbyte)0, true) });
+            GearCredit mateGear = cardGear(mateVerdict);
+            assert(outcome(mateVerdict).Contains("OtherAttribution") && !counted(mateVerdict)
+                && mateGear.Origin == GearOrigin.Unknown && mateGear.GearChecksum == 0u
+                && mate.Get(KillTier.Minor) == 0 && mate.Score(1000).KillPoints == 0,
+                "1.2.61: a teammate's attribution never carries the local observed weapon or credits it");
+
+            // Duplicate host attribution never reuses the gear or credits again.
+            object duplicateVerdict = doAccept(new[] { toaAttr, ev(1261L, 2L, 32781, Local, 20f, (byte)1, false, (sbyte)0, true) });
+            GearCredit duplicateGear = cardGear(duplicateVerdict);
+            assert(!counted(duplicateVerdict) && duplicateGear.Origin == GearOrigin.Unknown
+                && duplicateGear.GearChecksum == 0u && toa.Get(KillTier.Minor) == 1 && toa.Score(1000).KillPoints == 10,
+                "1.2.61: a duplicate host attribution for the same life does not reuse gear or credit again");
+
+            // Exact-card queueing must pass verdict.CardGear into the KillCard.
+            DirectoryInfo feedRoot = SourceLayout.SourceDir();
+            if (feedRoot == null) throw new InvalidOperationException("killfeed source root missing");
+            string trackerSource = File.ReadAllText(Path.Combine(feedRoot.FullName, "KillTracker.cs"));
+            int exactStart = trackerSource.IndexOf("private static void QueueHostExactCard", StringComparison.Ordinal);
+            int exactEnd = exactStart >= 0 ? trackerSource.IndexOf("private static void QueueCard", exactStart, StringComparison.Ordinal) : -1;
+            string exactBody = exactStart >= 0 && exactEnd > exactStart ? trackerSource.Substring(exactStart, exactEnd - exactStart) : string.Empty;
+            assert(exactBody.Contains("verdict.CardGear"),
+                "1.2.61: KillTracker.QueueHostExactCard feeds verdict.CardGear into the exact card source");
         }
         HawCoreHealthLink.Detach();
         if (failures.Count > 0)

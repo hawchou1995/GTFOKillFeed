@@ -198,8 +198,12 @@ internal sealed class KillCounterTotals
     }
 
     internal bool SettleHostKill(KillTier tier, long agentKey, ushort globalId, long now, out KillEvidence replaced)
+        => SettleHostKill(tier, agentKey, globalId, now, out replaced, out _);
+
+    internal bool SettleHostKill(KillTier tier, long agentKey, ushort globalId, long now, out KillEvidence replaced, out GearCredit cardGear)
     {
         replaced = null;
+        cardGear = default;
         int i = (int)tier;
         if ((uint)i >= 3) return false;
         lock (_gate)
@@ -219,6 +223,12 @@ internal sealed class KillCounterTotals
                     else if (!life.StaleAuthorityPlaceholder) return false; // a real exact credit: never award twice
                     // A StaleAuthorityPlaceholder is from a previous session/life of this GlobalID: replace it.
                 }
+                // 1.2.56: only this player's own live lethal candidate inside the lethal window carries its
+                // gear into the host card; anything closed, expired, foreign or placeholder stays Unknown.
+                else if (agentKey != 0 && key == agentKey && !life.StaleAuthorityPlaceholder
+                    && globalId != 0 && life.NetworkId == globalId
+                    && life.Lethal && life.Ticket != null && life.LethalAt <= now && now - life.LethalAt <= ClientWindowMs)
+                    cardGear = life.Ticket.Source;
                 life.Closed = true;
                 life.Lethal = false;
                 _client[key] = life;
@@ -235,6 +245,7 @@ internal sealed class KillCounterTotals
                 // No local candidate at all: the host's own attribution still credits this life once.
                 _client[agentKey] = new ClientLife { Damage = -1, NetworkId = globalId, Closed = true, StaleAuthorityPlaceholder = true };
             }
+            if (replaced != null) cardGear = replaced.Source;
             if (_counts[i] < int.MaxValue) _counts[i]++;
             if (replaced == null) _score.Kill(now);
             return true;
