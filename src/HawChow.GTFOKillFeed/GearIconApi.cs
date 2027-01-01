@@ -40,10 +40,15 @@ internal static class GearIconApi
     internal static void RequestIcon(GearIDRange range)
     {
         if (range == null) return;
+        uint checksum = Checksum(range);
+        RequestIcon(range, checksum, Path(checksum));
+    }
+
+    internal static void RequestIcon(GearIDRange range, uint checksum, string path)
+    {
+        if (range == null) return;
         try
         {
-            uint checksum = Checksum(range);
-            string path = Path(checksum);
             if (!GearIconPolicy.ShouldRequestGeneration(checksum, path)) return;
             if (!string.IsNullOrWhiteSpace(path) && File.Exists(path)) return;
             GearManager.PostIconJobs(range);

@@ -20,7 +20,7 @@ namespace UnityEngine
     public enum SpriteDrawMode {Simple,Sliced,Tiled}
     public class SpriteRenderer {public Sprite sprite=new();public Transform transform=new(){parent=new()};public GameObject gameObject=new();public SpriteDrawMode drawMode=SpriteDrawMode.Sliced;public Vector2 size=new(240,5);}
     public class Sprite {public Bounds bounds=new(){min=new(-1,-5,0),max=new(0,5,0),size=new(1,10,0)};}
-    public class Texture2D {public int width=2560,height=1440;}
+    public class Texture2D {public int width=2560,height=1440;public static Texture2D whiteTexture=new();}
     public class Camera
     {
         public bool enabled; public GameObject gameObject=new(); public int cullingMask=32,pixelWidth=2560,pixelHeight=1440;
@@ -57,8 +57,9 @@ namespace UnityEngine
     public static class GUI
     {
         public static Color color;public static Matrix4x4 matrix;public static GUISkin skin=new();
-        public static int Icons;public static List<string> Labels=new();
-        public static void DrawTexture(Rect r,Texture2D t,ScaleMode s,bool alpha){Icons++;}
+        public static int Icons;public static List<string> Labels=new();public static List<Rect> Rects=new();
+        public static void DrawTexture(Rect r,Texture2D t){Icons++;Rects.Add(r);}
+        public static void DrawTexture(Rect r,Texture2D t,ScaleMode s,bool alpha){Icons++;Rects.Add(r);}
         public static void Label(Rect r,GUIContent text,GUIStyle style){Labels.Add(text.text);}
         public static void Label(Rect r,string text,GUIStyle style){Labels.Add(text);}
     }

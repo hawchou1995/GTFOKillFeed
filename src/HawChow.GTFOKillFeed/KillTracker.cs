@@ -124,6 +124,8 @@ internal static class KillTracker
     private static readonly System.Collections.Generic.Dictionary<ushort, long> _agentKeyByGlobalId = new();
     private static readonly System.Collections.Generic.Dictionary<long, EnemyAgent> _agentByKey = new();
     private static readonly RepeatedLogBudget HostKillLogBudget = new();
+    // 1.2.62: own bounded receipt for the host-exact card gear decision (anonymous: no player or enemy identity).
+    private static readonly RepeatedLogBudget CardGearLogBudget = new();
 
     // 1.2.24: the damage root of the settlement this thread is inside right now (null outside one). The stagger receipt
     // hook uses it to prove that OnTakeDamage was called from THIS settlement, on THIS thread, for THIS enemy.
@@ -134,7 +136,7 @@ internal static class KillTracker
         HawCoreHealthLink.ReportSummary();
         if (KillLogBudget.Suppressed > 0)
             Plugin.Instance?.Log.LogInfo($"[KILLFEED] diagnostics=summary;seen={KillLogBudget.Seen};printed={KillLogBudget.Printed};suppressed={KillLogBudget.Suppressed};policy=first-3-and-every-100-per-kind");
-        KillLogBudget.Reset(); CountLogBudget.Reset(); ErrorLogBudget.Reset(); HostKillLogBudget.Reset(); _countSummaryLogged = false;
+        KillLogBudget.Reset(); CountLogBudget.Reset(); ErrorLogBudget.Reset(); HostKillLogBudget.Reset(); CardGearLogBudget.Reset(); _countSummaryLogged = false;
         Counters.Reset(); KillCounterHud.Reset();
         HawCoreScores.Reset();
         _scoreFrame = int.MinValue; _scoreLookup = 0UL; _scoreRecent = default;
@@ -143,6 +145,7 @@ internal static class KillTracker
         ClientCandidateLogBudget.Reset(); ClientCreditLogBudget.Reset(); ClientRefusalLogBudget.Reset();
         Ledger.Reset(); _identityByAgent.Clear(); LedgerLogBudget.Reset(); Cards.Clear(); Bursts.Clear(); _active = null; _originScope = null;
         CardAttribution.Reset();
+        HostToolGear.Reset();
         // 1.2.19: the feedback allowance is per LEVEL too (12 lines, then one exhaustion receipt), not per process.
         _diagnosticBudget = FeedbackLines;
         _diagnosticBudgetNoted = false;
@@ -173,6 +176,7 @@ internal static class KillTracker
         // dropped here as well - the new life must never inherit the old one's credit.
         _identityByAgent.Remove(agent.Pointer.ToInt64());
         VoidPendingFor(agent);
+        HostToolGear.ForgetEnemy(agentKey);
         // 1.2.38 bar wiring: the frozen kill frame belongs to the agent, not to a maybe-missing damage component.
         NotifyBar(() => EnemyBar.OnSetup(agent), "setup");
     }
@@ -207,6 +211,7 @@ internal static class KillTracker
             long damage = 0;
             try { if (agent.Damage != null) damage = agent.Damage.Pointer.ToInt64(); } catch { }
             long agentKey = agent.Pointer.ToInt64();
+            HostToolGear.ForgetEnemy(agentKey);
             Counters.ForgetClientLife(agentKey);
             ushort globalId = SafeNetworkId(agent);
             if (globalId != 0)
@@ -294,11 +299,44 @@ internal static class KillTracker
     {
         if (!Plugin.MasterEnabled) return null;
         var mine = CardAttribution.Active;
-        if (enemy == null || mine.Origin != GearOrigin.Mine || mine.Player == null) return null;
-        if (mine.Category != 0 && data.gearCategoryId != 0 && data.gearCategoryId != mine.Category) return null;
+        if (enemy == null) return null;
+        if (mine.Origin != GearOrigin.Mine || mine.Player == null)
+        {
+            // 1.2.63 review: an explosion outside a proven local mine scope has no source. Never
+            // borrow a mine identity observed earlier in the level by category; a conflicting
+            // explosion clears this enemy life's earlier evidence and keeps generic Explosion.
+            ClearExplosionEvidence(enemy);
+            return null;
+        }
+        if (mine.Category != 0 && data.gearCategoryId != 0 && data.gearCategoryId != mine.Category)
+        {
+            ClearExplosionEvidence(enemy);
+            return null;
+        }
         var scope = Begin(enemy, mine.Player, -1, enemy.transform.position, Vector3.zero, DamageOrigin.Other);
         scope.Root.GearCategoryId = data.gearCategoryId;
+        // 1.2.63 review: a proven local mine scope must also record this same enemy life for the
+        // later host-confirmed cause=3 card, not only for the local capture path.
+        if (mine.Category != 0u)
+        {
+            GearCredit credit = HostToolGear.ResolveMine(mine.Category);
+            var owner = enemy.Owner;
+            ushort id = owner != null ? SafeNetworkId(owner) : (ushort)0;
+            if (credit.Origin == GearOrigin.Mine && id != 0)
+                HostToolGear.NoteEnemyExplosion(owner.Pointer.ToInt64(), id, mine.Category, credit, Environment.TickCount64, true);
+        }
         return scope;
+    }
+
+    private static void ClearExplosionEvidence(Dam_EnemyDamageBase enemy)
+    {
+        try
+        {
+            var owner = enemy?.Owner;
+            ushort id = owner != null ? SafeNetworkId(owner) : (ushort)0;
+            if (id != 0) HostToolGear.ClearEnemyExplosion(owner.Pointer.ToInt64(), id);
+        }
+        catch { }
     }
 
     private static DamageScope Begin(Dam_EnemyDamageBase enemy, Agent sourceAgent, int limbId, Vector3 position, Vector3 direction, DamageOrigin entry)
@@ -912,9 +950,16 @@ internal static class KillTracker
     private static bool ClientHitEligible(DamageRoot root)
         => root != null && !root.Invalidated && root.LocalSource && root.PlayerLookup != 0 && root.HasValue && root.LimbObserved
            && !root.Processed && !root.Credited && !root.ClientHitSeen && root.HealthBefore > 0 && root.Damage > 0;
+    // 1.2.62: a processed local settlement never publishes a client estimate, but its own gear evidence survives.
+    private static bool ProcessedHitGearEligible(DamageRoot root)
+        => root != null && KillCounterPolicy.ProcessedGearOnly(true, root.Invalidated, root.LocalSource, root.PlayerLookup,
+            root.HasValue, root.LimbObserved, root.Processed, root.Credited, root.ClientHitSeen, root.HealthBefore, root.Damage);
     private static void ObserveClientHit(Dam_EnemyDamageBase enemy, DamageRoot root)
     {
-        if (!Plugin.MasterEnabled || !ClientHitEligible(root)) return;
+        if (!Plugin.MasterEnabled || root == null) return;
+        bool eligible = ClientHitEligible(root);
+        bool processedGear = !eligible && ProcessedHitGearEligible(root);
+        if (!eligible && !processedGear) return;
         try
         {
             if (SNetwork.SNet.IsMaster || enemy == null || enemy.Pointer != root.EnemyPointer) return;
@@ -931,7 +976,8 @@ internal static class KillTracker
                 root.AgentPointer == agent.Pointer, root.EnemyPointer == enemy.Pointer,
                 root.NetworkIdAtHitStart != 0 && root.NetworkIdAtHitStart == networkId);
             if (!publishable) return;
-            PublishClientHit(enemy, agent, root, "hit");
+            if (eligible) PublishClientHit(enemy, agent, root, "hit");
+            else RecordProcessedHitGear(agent, root);
             // The one-shot flag is spent only after the observation was actually published: a guard that bailed out
             // above must leave the root open, otherwise this damage call can never be observed again.
             root.ClientHitSeen = true;
@@ -946,10 +992,42 @@ internal static class KillTracker
         ushort id = agent.GlobalID;
         if (root.Equipment.Origin == GearOrigin.Unknown && Counters.NeedsSource(owner, damage, id, now, root.HealthBefore, root.Damage, volley))
             root.Equipment = CardAttribution.Capture(root);
+        // 1.2.62: the host may confirm this life as ours even when this client's own accounting never
+        // crossed its lethal threshold; capture or reuse the gear actually observed on this life's own local hit
+        // once per life/weapon/window, never the currently held weapon.
+        if (root.Equipment.Origin == GearOrigin.Unknown)
+            root.Equipment = ResolveHitGear(owner, damage, id, now, root);
+        bool unproven = root.Equipment.Origin == GearOrigin.Unknown && root.Equipment.GearChecksum == 0u;
         bool candidate = Counters.ObserveClientHit(owner, damage, id, now, root.HealthBefore, root.Damage, volley,
-            root.Equipment, root.Weakspot);
+            root.Equipment, root.Weakspot, unproven);
         if (candidate && ClientCandidateLogBudget.TryLog("candidate"))
             Plugin.Instance?.Log.LogInfo($"[KILLCOUNTER] client=candidate;source={source};enemyId={agent.EnemyDataID};instance={agent.GlobalID};healthBefore={root.HealthBefore:0.##};hit={root.Damage:0.##};volley={volley != null}");
+    }
+    // 1.2.62: resolve this hit's gear evidence. A matching same-gun context reuses the life's fresh cached gear,
+    // so a baseline rebuild keeps it and every real same-gun hit refreshes its timestamp; a changed context
+    // captures its own gear and, when that capture fails, drops the disproved old gear; no context and the
+    // currently held weapon never borrow one.
+    private static GearCredit ResolveHitGear(long owner, long damage, ushort id, long now, DamageRoot root)
+    {
+        if (root.Equipment.Origin != GearOrigin.Unknown) return root.Equipment;
+        if (Counters.NeedsHitGear(owner, damage, id, now, CardAttribution.Active.Origin, CardAttribution.Active.Checksum, root.GearCategoryId != 0))
+        {
+            GearCredit captured = CardAttribution.Capture(root);
+            if (captured.Origin == GearOrigin.Unknown)
+                Counters.DropMismatchedHitGear(owner, damage, id, CardAttribution.Active.Origin, CardAttribution.Active.Checksum);
+            return captured;
+        }
+        return Counters.TryReuseHitGear(owner, damage, id, now, CardAttribution.Active.Origin, CardAttribution.Active.Checksum, out GearCredit cached)
+            ? cached : default;
+    }
+    // 1.2.62: a local hit whose settlement already ran through ProcessReceivedDamage keeps its own gear evidence
+    // for the later host confirmation; no client candidate, damage accumulation, count, score or kill is made.
+    private static void RecordProcessedHitGear(EnemyAgent agent, DamageRoot root)
+    {
+        long owner = agent.Pointer.ToInt64(), damage = root.EnemyPointer.ToInt64(), now = Environment.TickCount64;
+        ushort id = SafeNetworkId(agent);
+        root.Equipment = ResolveHitGear(owner, damage, id, now, root);
+        Counters.RecordHitGear(owner, damage, id, now, root.Equipment);
     }
     // 1.2.38: a death callback fired while this settlement was still on the stack. Nothing is settled on the strength
     // of the flag alone - by the time the finalizer runs, every fact that made the flag meaningful is proved again:
@@ -1228,6 +1306,7 @@ internal static class KillTracker
                 return;
             }
             if (!verdict.Counted) return;
+            CardGearTrace(e, verdict);
             // An active host keeps the native card (weapon source, weakspot kind, head icon):
             // only retire the estimate card the shared settlement replaced.
             if (sharedHost) { if (verdict.Replaced != null) Cards.RemoveEstimate(verdict.Replaced); }
@@ -1236,6 +1315,15 @@ internal static class KillTracker
                 CountLog($"[KILLCOUNTER] host-kill=exact;tier={verdict.Tier};replaced={verdict.Replaced != null};cause={e.Cause};remote={e.Remote}");
         }
         catch (Exception error) { ErrorLog("[KILLCOUNTER] host-kill-skipped;error=" + error.GetType().Name); }
+    }
+
+    // 1.2.62: one bounded anonymous receipt for the exact-card gear decision: origin, cause and whether an
+    // icon identity exists, never a player, account or enemy name. First three per reason, then every hundredth.
+    private static void CardGearTrace(HostKillEvent e, HostKillVerdict verdict)
+    {
+        string key = $"[KILLCOUNTER] card-gear={verdict.CardGear.Origin};cause={e.Cause}";
+        if (!CardGearLogBudget.TryLog(key)) return;
+        Plugin.Instance?.Log.LogInfo(key + $";hasKey={!string.IsNullOrEmpty(verdict.CardGear.IconKey)};replaced={verdict.Replaced != null};remote={e.Remote}");
     }
 
     private static void QueueHostExactCard(HostKillEvent e, HostKillVerdict verdict)
@@ -1267,7 +1355,7 @@ internal static class KillTracker
             IsFlyer(agent), HasArmorLimb(enemy)).Flight;
         string rawName = ResolveEnemyName(agent);
         // 1.2.56: the host event has no weapon identity; a locally proven melee kill resolves its own
-        // GearMelee slot / already captured hit snapshot. Bullet/sentry gear comes from the settled verdict.
+        // GearMelee slot / already captured hit snapshot. Bullet, mine and sentry gear comes from the settled verdict.
         GearOrigin replacedOrigin = verdict.Replaced != null ? verdict.Replaced.Source.Origin : GearOrigin.Unknown;
         GearCredit source = verdict.CardGear;
         if (HostKillMeleeSource.ShouldResolve(e.Cause, verdict.Counted, replacedOrigin))

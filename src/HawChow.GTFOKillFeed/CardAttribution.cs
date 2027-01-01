@@ -70,13 +70,21 @@ internal static class CardAttribution
     internal static void Turret(SentryGunInstance_Firing_Bullets gun, bool damaging)
     {
         Active = default;
-        if (!Plugin.MasterEnabled) { Active = default; return; }
         try
         {
             var core = gun?.m_core;
-            if (!damaging || core?.Owner?.Owner?.IsLocal != true) return;
-            GearIconApi.RequestIcon(core.GearIDRange);
-            Active = new Context(GearOrigin.Sentry, core.Owner, null, 0, core.GearIDRange?.PublicGearName, GearIconApi.Checksum(core.GearIDRange));
+            bool ownerLocal = core?.Owner?.Owner?.IsLocal == true;
+            if (!GearIconPolicy.SentryObserve(Plugin.MasterEnabled, ownerLocal)) return;
+            GearIDRange range = core.GearIDRange;
+            uint checksum = GearIconApi.Checksum(range);
+            if (!HostToolGear.SentryKnown(checksum))
+            {
+                string path = GearIconApi.Path(checksum);
+                GearIconApi.RequestIcon(range, checksum, path);
+                HostToolGear.ObserveSentry(new GearCredit(GearOrigin.Sentry, range?.PublicGearName, checksum, path));
+            }
+            if (!GearIconPolicy.SentryActivate(Plugin.MasterEnabled, ownerLocal, damaging)) return;
+            Active = new Context(GearOrigin.Sentry, core.Owner, null, 0, range?.PublicGearName, checksum);
         }
         catch { }
     }
@@ -89,8 +97,9 @@ internal static class CardAttribution
             var core = mine?.m_core;
             if (core?.Owner?.Owner?.IsLocal != true) return;
             var item = mine.GetComponent<MineDeployerInstance>();
-            GearIconApi.RequestIcon(item);
-            Active = new Context(GearOrigin.Mine, core.Owner, item, core.GearCategoryId, null, GearIconApi.Checksum(item));
+            GearCredit credit = Credit(GearOrigin.Mine, item);
+            HostToolGear.ObserveMine(core.GearCategoryId, credit);
+            Active = new Context(GearOrigin.Mine, core.Owner, item, core.GearCategoryId, null, credit.GearChecksum);
         }
         catch { }
     }
@@ -234,6 +243,18 @@ internal static class CardSentryPatch
 {
     [HarmonyPrefix] private static void Prefix(SentryGunInstance_Firing_Bullets __instance, bool doDamage, out CardAttribution.Context __state)
     { __state = CardAttribution.Active; CardAttribution.Turret(__instance, doDamage); }
+    [HarmonyFinalizer] private static Exception Finalizer(CardAttribution.Context __state, Exception __exception)
+    { CardAttribution.Active = __state; return __exception; }
+}
+
+// 1.2.63 review: verified second native sentry fire entry point. Its first argument is isMaster
+// (not doDamage), so it only opens a damaging context on the host; owner-local identity is still
+// observed on guests with isMaster=false.
+[HarmonyPatch(typeof(SentryGunInstance_Firing_Bullets), "UpdateFireShotgunSemi")]
+internal static class CardSentryShotgunPatch
+{
+    [HarmonyPrefix] private static void Prefix(SentryGunInstance_Firing_Bullets __instance, bool isMaster, out CardAttribution.Context __state)
+    { __state = CardAttribution.Active; CardAttribution.Turret(__instance, isMaster); }
     [HarmonyFinalizer] private static Exception Finalizer(CardAttribution.Context __state, Exception __exception)
     { CardAttribution.Active = __state; return __exception; }
 }

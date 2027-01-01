@@ -414,6 +414,9 @@ internal static class Program
         KillCounterTests.Run(Check);
         KillCounterWindowRegressionTests.Run(Check);
         HostKillAttributionTests.Run(Check);
+        HostCardGearHitEvidenceTests.Run(Check);
+        HostToolGearTests.Run(Check);
+        ReviewGapTests.Run(Check);
         DamageNumberOpacityTests.Run(Check);
         HitSoundPolicyTests.Run(Check);
         HitSoundAssetTests.Run(Check);

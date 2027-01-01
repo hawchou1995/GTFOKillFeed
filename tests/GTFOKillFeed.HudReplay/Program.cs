@@ -153,4 +153,38 @@ layer=Setup();Plugin.Enabled.Value=false;Draw();Check(GUI.Icons==0&&!Plugin.Inst
 layer=Setup();Plugin.Enabled.Value=false;KillCounterHud.Draw(new(),new(),new());Plugin.Enabled.Value=true;Draw();Check(GUI.Icons==3,"re-enabling the global master switch restores the counter HUD");
 layer=Setup();KillCounterHud.Tick(100);KillCounterHud.Draw(null,null,null);
 Check(GUI.Labels.Contains("I")&&GUI.Labels.Contains("II")&&GUI.Labels.Contains("III")&&GUI.Labels.Count==11,"missing icons preserve score, tier labels and numbers");
+// 1.2.63: explicit fallback silhouettes painted through the real IMGUI draw command (no blank slot).
+var slotA=new Rect(10f,20f,32f,32f);
+GUI.Icons=0;GUI.Rects.Clear();
+GearGlyphPainter.Paint(slotA,GearOrigin.Sentry,1f,1f);
+Check(GUI.Icons==6&&GUI.Rects.Count==6&&GUI.Rects.All(r=>r.x>=slotA.x&&r.y>=slotA.y&&r.x+r.width<=slotA.x+slotA.width+0.001f&&r.y+r.height<=slotA.y+slotA.height+0.001f),
+    "sentry silhouette paints six bounded IMGUI rectangles into the slot");
+var sentryRects=GUI.Rects.ToList();
+GUI.Icons=0;GUI.Rects.Clear();
+GearGlyphPainter.Paint(slotA,GearOrigin.Mine,1f,1f);
+Check(GUI.Icons==5&&GUI.Rects.Count==5&&GUI.Rects.All(r=>r.x>=slotA.x&&r.y>=slotA.y&&r.x+r.width<=slotA.x+slotA.width+0.001f&&r.y+r.height<=slotA.y+slotA.height+0.001f),
+    "mine silhouette paints five bounded IMGUI rectangles into the slot");
+var mineRects=GUI.Rects.ToList();
+Check(!mineRects.Select(r=>r.width.ToString("0.###")+"/"+r.height.ToString("0.###")).SequenceEqual(sentryRects.Select(r=>r.width.ToString("0.###")+"/"+r.height.ToString("0.###"))),
+    "sentry and mine silhouettes are different shapes, not the same placeholder");
+GUI.Icons=0;GUI.Rects.Clear();
+GearGlyphPainter.Paint(slotA,GearOrigin.Explosion,1f,1f);
+Check(GUI.Icons==9&&GUI.Rects.Count==9&&GUI.Rects.All(r=>r.x>=slotA.x&&r.y>=slotA.y&&r.x+r.width<=slotA.x+slotA.width+0.001f&&r.y+r.height<=slotA.y+slotA.height+0.001f),
+    "generic explosion silhouette paints nine bounded IMGUI rectangles and is distinct from the mine");
+var explosionRects=GUI.Rects.ToList();
+Check(!explosionRects.Select(r=>r.width.ToString("0.###")+"/"+r.height.ToString("0.###")).SequenceEqual(mineRects.Select(r=>r.width.ToString("0.###")+"/"+r.height.ToString("0.###"))),
+    "generic explosion and mine glyphs are visibly different");
+GUI.Icons=0;GUI.Rects.Clear();
+var slotB=new Rect(0f,0f,64f,64f);
+GearGlyphPainter.Paint(slotB,GearOrigin.Mine,0.5f,1.5f);
+Check(GUI.Rects.Count==5&&Math.Abs(GUI.Rects[0].width-0.36f*64f)<0.001f&&Math.Abs(GUI.Rects[0].height-0.36f*64f)<0.001f,
+    "mine silhouette scales with the icon slot (64 px body is 0.36 of the slot)");
+GUI.Icons=0;GUI.Rects.Clear();
+GearGlyphPainter.Paint(slotA,GearOrigin.Primary,1f,1f);
+Check(GUI.Icons==0&&GUI.Rects.Count==0,
+    "non-fallback gun origin paints no silhouette and keeps the existing texture/placeholder path");
+Check(GearIconPolicy.FallbackLabel(GearOrigin.Explosion,true)!="绊雷"&&GearIconPolicy.FallbackLabel(GearOrigin.Explosion,false)!="MINE"
+    &&GearIconPolicy.FallbackLabel(GearOrigin.Mine,true)=="绊雷"&&GearIconPolicy.FallbackLabel(GearOrigin.Sentry,false)=="SENTRY",
+    "fallback labels name generic explosion as explosion, never as a mine");
+Console.WriteLine("HUD_REPLAY_SILHOUETTES=PASS");
 Console.WriteLine($"HUD_REPLAY=PASS;ASSERTIONS={passed};PRODUCTION=Tick+Draw;ENGINE=API-boundary-doubles;GAMEPLAY=NOT-RUN");

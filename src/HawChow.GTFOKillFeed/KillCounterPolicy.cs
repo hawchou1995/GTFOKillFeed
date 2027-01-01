@@ -112,6 +112,80 @@ internal sealed class KillCounterTotals
         }
     }
 
+    // 1.2.62: bounded precheck for capturing the gear of a non-lethal local hit. The host may confirm
+    // the life as ours even when this client's own damage accounting never crossed its lethal threshold.
+    // A capture is scheduled only when a real fire/category context exists and this life holds no fresh
+    // identical gear yet; ObserveClientHit remains the only writer.
+    internal bool NeedsHitGear(long agent, long damage, ushort networkId, long now, GearOrigin origin, uint checksum, bool category)
+    {
+        if (!_inLevel || agent == 0 || damage == 0) return false;
+        if (origin == GearOrigin.Unknown && checksum == 0u && !category) return false;
+        lock (_gate)
+        {
+            if (!_client.TryGetValue(agent, out var life)) return true;
+            if (life.Closed) return false;
+            if (life.Damage != damage || life.NetworkId != networkId) return true;
+            if (now < life.LastAt) return false;
+            if (!life.HasHitGear || now - life.HitGearAt > ClientWindowMs) return true;
+            return life.HitGear.Origin != origin || life.HitGear.GearChecksum != checksum;
+        }
+    }
+
+    // 1.2.62: a cheap hit whose own firing context proves the same weapon reuses this life's fresh cached gear, so
+    // a baseline rebuild keeps it and every real same-gun hit refreshes its timestamp. An absent or different
+    // context never returns cached gear: the life alone or the held weapon is never a reason to borrow.
+    internal bool TryReuseHitGear(long agent, long damage, ushort networkId, long now, GearOrigin origin, uint checksum, out GearCredit gear)
+    {
+        gear = default;
+        if (!_inLevel || agent == 0 || damage == 0) return false;
+        if (origin == GearOrigin.Unknown && checksum == 0u) return false;
+        lock (_gate)
+        {
+            if (!_client.TryGetValue(agent, out var life)) return false;
+            if (life.Closed || life.Damage != damage || life.NetworkId != networkId) return false;
+            if (now < life.LastAt || !life.HasHitGear || life.HitGearAt > now || now - life.HitGearAt > ClientWindowMs) return false;
+            if (life.HitGear.Origin != origin || life.HitGear.GearChecksum != checksum) return false;
+            gear = life.HitGear;
+            return true;
+        }
+    }
+
+    // 1.2.62: an explicit firing context that disagrees with this life's cached gear and captured nothing disproves
+    // the old gear; the previous weapon's icon must never reach the host-confirmed card or a later guess.
+    internal void DropMismatchedHitGear(long agent, long damage, ushort networkId, GearOrigin origin, uint checksum)
+    {
+        if (origin == GearOrigin.Unknown && checksum == 0u) return;
+        lock (_gate)
+        {
+            if (!_client.TryGetValue(agent, out var life) || life.Closed) return;
+            if (life.Damage != damage || life.NetworkId != networkId) return;
+            if (!life.HasHitGear || SameGear(life.HitGear, origin, checksum)) return;
+            life.HasHitGear = false; life.HitGear = default; life.HitGearAt = 0;
+            _client[agent] = life;
+        }
+    }
+
+    // 1.2.62: a local hit whose settlement already ran through ProcessReceivedDamage keeps only its gear evidence
+    // for the later host confirmation; damage accumulation, lethal anchors, counts, score and refusals are untouched.
+    internal void RecordHitGear(long agent, long damage, ushort networkId, long now, GearCredit source)
+    {
+        if (agent == 0 || damage == 0 || !HasGear(source)) return;
+        lock (_gate)
+        {
+            if (!_inLevel) return;
+            if (_client.TryGetValue(agent, out var life))
+            {
+                if (life.Closed || life.Damage != damage || life.NetworkId != networkId || now < life.LastAt) return;
+            }
+            else
+            {
+                life = new ClientLife { Damage = damage, NetworkId = networkId, FirstAt = now, LastAt = now };
+            }
+            life.HitGear = source; life.HitGearAt = now; life.HasHitGear = true;
+            _client[agent] = life;
+        }
+    }
+
     private struct ClientLife
     {
         internal long Damage;
@@ -125,6 +199,9 @@ internal sealed class KillCounterTotals
         internal KillTier Tier;
         internal bool Lethal, Closed, Estimated, StaleAuthorityPlaceholder;
         internal KillEvidence Ticket;
+        internal GearCredit HitGear; // 1.2.62: gear this client observed on this life's own local hit
+        internal long HitGearAt;     // moment that gear was captured; bounded by ClientWindowMs at settle
+        internal bool HasHitGear;
         internal int ScoreAward;     // exact score bonus an estimate contributed, for revocation
     }
 
@@ -223,12 +300,18 @@ internal sealed class KillCounterTotals
                     else if (!life.StaleAuthorityPlaceholder) return false; // a real exact credit: never award twice
                     // A StaleAuthorityPlaceholder is from a previous session/life of this GlobalID: replace it.
                 }
-                // 1.2.56: only this player's own live lethal candidate inside the lethal window carries its
-                // gear into the host card; anything closed, expired, foreign or placeholder stays Unknown.
+                // 1.2.62: this player's own life carries the gear this client actually observed on its own
+                // local hit into the host-confirmed card, even when this client's accounting never crossed
+                // its lethal threshold (host-authoritative health / prediction drift). Same life, same
+                // local player and inside the 750 ms window only; closed, expired, foreign, placeholder or
+                // gear-less lives stay Unknown, and the held weapon is never consulted.
                 else if (agentKey != 0 && key == agentKey && !life.StaleAuthorityPlaceholder
-                    && globalId != 0 && life.NetworkId == globalId
-                    && life.Lethal && life.Ticket != null && life.LethalAt <= now && now - life.LethalAt <= ClientWindowMs)
-                    cardGear = life.Ticket.Source;
+                    && globalId != 0 && life.NetworkId == globalId)
+                {
+                    bool lethalAnchor = life.Lethal && life.Ticket != null
+                        && life.LethalAt <= now && now - life.LethalAt <= ClientWindowMs;
+                    cardGear = lethalAnchor ? life.Ticket.Source : FreshHitGear(life, now);
+                }
                 life.Closed = true;
                 life.Lethal = false;
                 _client[key] = life;
@@ -338,7 +421,7 @@ internal sealed class KillCounterTotals
     // Returns true when this hit made (or had already made) the accumulated damage reach the baseline, i.e. when a
     // later death may be credited. It never credits anything by itself.
     internal bool ObserveClientHit(long agent, long damage, ushort networkId, long now, float health, float dealt,
-        object volley, GearCredit source = default, bool weak = false)
+        object volley, GearCredit source = default, bool weak = false, bool unprovenOwnGear = false)
     {
         if (agent == 0 || damage == 0 || !float.IsFinite(health) || health <= 0 || !float.IsFinite(dealt) || dealt <= 0)
         {
@@ -367,6 +450,16 @@ internal sealed class KillCounterTotals
                 {
                     // A pellet may advance the observation clock, never the lethal anchor.
                     life.LastAt = now;
+                    // 1.2.62: a pellet of the same live life may still carry this client's hit gear. A later
+                    // pellet of the SAME shot fills a gear-less ticket while this life has no conflicting gear;
+                    // the kill is never re-settled.
+                    if (HasGear(source))
+                    {
+                        if (sameShot && life.Ticket != null && !HasGear(life.Ticket.Source)
+                            && (!life.HasHitGear || SameGear(life.HitGear, source)))
+                            life.Ticket = new KillEvidence(source, life.Ticket.Weak);
+                        life.HitGear = source; life.HitGearAt = now; life.HasHitGear = true;
+                    }
                     _client[agent] = life;
                     return true;
                 }
@@ -380,11 +473,11 @@ internal sealed class KillCounterTotals
                 life.LastAt = now;
                 life.Lethal = life.Dealt >= life.Baseline;
                 if (life.Lethal) life.LethalAt = now;
-                return Store(agent, life, life.Lethal, source, weak);
+                return Store(agent, life, life.Lethal, source, weak, now, unprovenOwnGear);
             }
             // First observation, changed baseline/identity, or expired window: carry no damage over.
             life = NewRun(damage, networkId, health, dealt, now, volley);
-            return Store(agent, life, life.Lethal, source, weak);
+            return Store(agent, life, life.Lethal, source, weak, now, unprovenOwnGear);
         }
     }
 
@@ -401,10 +494,35 @@ internal sealed class KillCounterTotals
         return run;
     }
 
-    private bool Store(long agent, ClientLife life, bool becameCandidate, GearCredit source, bool weak)
+    // 1.2.62: true when the credit carries a real gear identity (origin, checksum or icon path).
+    private static bool HasGear(GearCredit gear)
+        => gear.Origin != GearOrigin.Unknown || gear.GearChecksum != 0u || !string.IsNullOrEmpty(gear.IconPath);
+    private static bool SameGear(GearCredit gear, GearOrigin origin, uint checksum)
+        => gear.Origin == origin && gear.GearChecksum == checksum;
+    private static bool SameGear(GearCredit left, GearCredit right)
+        => SameGear(left, right.Origin, right.GearChecksum);
+
+    // 1.2.62: this life's own local-hit gear, only while it is inside the same 750 ms window.
+    private static GearCredit FreshHitGear(ClientLife life, long now)
+        => life.HasHitGear && life.HitGearAt <= now && now - life.HitGearAt <= ClientWindowMs ? life.HitGear : default;
+
+    private bool Store(long agent, ClientLife life, bool becameCandidate, GearCredit source, bool weak, long now, bool unprovenOwnGear)
     {
         _observed++;
-        if (becameCandidate) { _candidates++; life.Ticket = new KillEvidence(source, weak); }
+        // 1.2.62: remember the gear this client actually observed on this life's own local hit even
+        // when the run never becomes lethal: the host may still confirm the life as ours. A hit
+        // without gear context never erases gear already observed on this life.
+        if (HasGear(source)) { life.HitGear = source; life.HitGearAt = now; life.HasHitGear = true; }
+        if (becameCandidate)
+        {
+            _candidates++;
+            // 1.2.62: when the lethal hit itself carried no captured gear, the same life's earlier
+            // local-hit gear inside the window fills the ticket; the held weapon is never consulted.
+            // A production hit whose own gear stayed unproven never backfills that earlier gear: with
+            // the same-gun reuse above it would only happen after a weapon switch or a failed read.
+            life.Ticket = new KillEvidence(HasGear(source) ? source
+                : unprovenOwnGear ? default(GearCredit) : FreshHitGear(life, now), weak);
+        }
         _client[agent] = life;
         return life.Lethal;
     }
@@ -603,6 +721,14 @@ internal readonly struct KillCounterLayout
 
 internal static class KillCounterPolicy
 {
+    // 1.2.62: a local settlement that already ran through ProcessReceivedDamage shares the root and sets Processed,
+    // so the 1.2.36 gate keeps it out of client estimation. The same local hit still has gear evidence for its own
+    // life; this route records only that gear and never changes damage, counts, score or kill settlement.
+    internal static bool ProcessedGearOnly(bool hasRoot, bool invalidated, bool localSource, ulong playerLookup,
+        bool hasValue, bool limbObserved, bool processed, bool credited, bool clientHitSeen, float healthBefore, float damage)
+        => hasRoot && !invalidated && localSource && playerLookup != 0 && hasValue && limbObserved && processed
+           && !credited && !clientHitSeen && healthBefore > 0 && damage > 0;
+
     // 1.2.54: a settlement may publish a client candidate while the enemy is still alive, or when the hit started
     // against a valid living target (start-of-hit evidence) and the same life is still being settled. A target that
     // was already dead at hit start, a recycled/changed identity or an unknown network id can never publish this

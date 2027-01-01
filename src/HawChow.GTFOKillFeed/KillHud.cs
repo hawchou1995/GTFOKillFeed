@@ -116,7 +116,9 @@ public sealed class KillHud : MonoBehaviour
         return card.Title.Text;
     }
 
-    private static string GearLine(KillCard card) => card.Source.Name ?? string.Empty;
+    private static string GearLine(KillCard card)
+        => !string.IsNullOrEmpty(card.Source.Name) ? card.Source.Name
+            : GearIconPolicy.FallbackLabel(card.Source.Origin, Plugin.Language != null && KillPolicy.IsChinese(Plugin.Language.Value)) ?? string.Empty;
 
     private static readonly Color GearTone = new(0.74f, 0.87f, 0.91f);
 
@@ -165,16 +167,25 @@ public sealed class KillHud : MonoBehaviour
         }
         else
         {
-            // The same square placeholder is used while an icon is loading and when the game has no
-            // icon for this gear, so the second row never jumps or stretches.
-            GUI.color = new Color(0.55f, 0.62f, 0.65f, 0.16f * alpha);
-            GUI.DrawTexture(slotRect, Texture2D.whiteTexture);
-            GUI.color = new Color(0.66f, 0.72f, 0.75f, 0.34f * alpha);
-            float edge = Mathf.Max(1f, scale);
-            GUI.DrawTexture(new Rect(slotRect.x, slotRect.y, slotRect.width, edge), Texture2D.whiteTexture);
-            GUI.DrawTexture(new Rect(slotRect.x, slotRect.yMax - edge, slotRect.width, edge), Texture2D.whiteTexture);
-            GUI.DrawTexture(new Rect(slotRect.x, slotRect.y, edge, slotRect.height), Texture2D.whiteTexture);
-            GUI.DrawTexture(new Rect(slotRect.xMax - edge, slotRect.y, edge, slotRect.height), Texture2D.whiteTexture);
+            // 1.2.63: no generated texture yet (or none exists for a picked consumable mine /
+            // fallback tool): draw the explicit tool/explosion silhouette instead of an empty slot.
+            if (GearIconPolicy.FallbackRects(card.Source.Origin) != null)
+            {
+                GearGlyphPainter.Paint(slotRect, card.Source.Origin, alpha, scale);
+            }
+            else
+            {
+                // The same square placeholder is used while a gun icon is loading and when the game has no
+                // icon for this gear, so the second row never jumps or stretches.
+                GUI.color = new Color(0.55f, 0.62f, 0.65f, 0.16f * alpha);
+                GUI.DrawTexture(slotRect, Texture2D.whiteTexture);
+                GUI.color = new Color(0.66f, 0.72f, 0.75f, 0.34f * alpha);
+                float edge = Mathf.Max(1f, scale);
+                GUI.DrawTexture(new Rect(slotRect.x, slotRect.y, slotRect.width, edge), Texture2D.whiteTexture);
+                GUI.DrawTexture(new Rect(slotRect.x, slotRect.yMax - edge, slotRect.width, edge), Texture2D.whiteTexture);
+                GUI.DrawTexture(new Rect(slotRect.x, slotRect.y, edge, slotRect.height), Texture2D.whiteTexture);
+                GUI.DrawTexture(new Rect(slotRect.xMax - edge, slotRect.y, edge, slotRect.height), Texture2D.whiteTexture);
+            }
         }
         if (string.IsNullOrEmpty(line)) return;
         float slotWidth = GearIconPolicy.SlotWidth(scale);

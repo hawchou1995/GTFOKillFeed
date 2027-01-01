@@ -47,6 +47,13 @@ internal static class GearIconPolicy
     internal static bool ShouldRequestGeneration(uint gearChecksum, string iconPath)
         => gearChecksum != 0u && CleanPath(iconPath) == null;
 
+    // 1.2.63 review: a guest sentry may fire without local damage (FireBullet doDamage=false, or
+    // UpdateFireShotgunSemi without host authority). Owner-local identity is still observed for a
+    // host-confirmed cause=6 card, while only a damaging local call opens a damage context.
+    internal static bool SentryObserve(bool masterEnabled, bool ownerLocal) => masterEnabled && ownerLocal;
+    internal static bool SentryActivate(bool masterEnabled, bool ownerLocal, bool damaging)
+        => masterEnabled && ownerLocal && damaging;
+
     internal static float IconSize(float scale) => BaseIconSize * Scale(scale);
     internal static float IconGap(float scale) => BaseIconGap * Scale(scale);
     internal static float SlotWidth(float scale) => IconSize(scale) + IconGap(scale);
@@ -74,4 +81,45 @@ internal static class GearIconPolicy
         if (!KillPolicy.IsFinite(available) || available <= 0f || !KillPolicy.IsFinite(desired) || desired <= 0f) return 0f;
         return Math.Min(desired, available * MetricsShare);
     }
+
+    // 1.2.63: explicit normalized silhouettes for tool/explosion cards that have no generated
+    // texture yet (picked consumable mines carry no GearIDRange). Shapes are disjoint enough to be
+    // told apart at 32 px and scale with the card slot; the generic blast never claims to be a mine.
+    private static readonly GearIconBox[] SentryGlyph =
+    {
+        new GearIconBox(0.14f, 0.80f, 0.72f, 0.12f), new GearIconBox(0.44f, 0.56f, 0.12f, 0.24f),
+        new GearIconBox(0.24f, 0.34f, 0.50f, 0.22f), new GearIconBox(0.62f, 0.40f, 0.28f, 0.10f),
+        new GearIconBox(0.20f, 0.18f, 0.08f, 0.16f), new GearIconBox(0.36f, 0.24f, 0.36f, 0.10f),
+    };
+    private static readonly GearIconBox[] MineGlyph =
+    {
+        new GearIconBox(0.32f, 0.32f, 0.36f, 0.36f), new GearIconBox(0.45f, 0.08f, 0.10f, 0.24f),
+        new GearIconBox(0.45f, 0.68f, 0.10f, 0.24f), new GearIconBox(0.08f, 0.45f, 0.24f, 0.10f),
+        new GearIconBox(0.68f, 0.45f, 0.24f, 0.10f),
+    };
+    private static readonly GearIconBox[] ExplosionGlyph =
+    {
+        new GearIconBox(0.40f, 0.40f, 0.20f, 0.20f), new GearIconBox(0.44f, 0.06f, 0.12f, 0.24f),
+        new GearIconBox(0.44f, 0.70f, 0.12f, 0.24f), new GearIconBox(0.06f, 0.44f, 0.24f, 0.12f),
+        new GearIconBox(0.70f, 0.44f, 0.24f, 0.12f), new GearIconBox(0.14f, 0.14f, 0.12f, 0.12f),
+        new GearIconBox(0.74f, 0.14f, 0.12f, 0.12f), new GearIconBox(0.14f, 0.74f, 0.12f, 0.12f),
+        new GearIconBox(0.74f, 0.74f, 0.12f, 0.12f),
+    };
+
+    internal static GearIconBox[] FallbackRects(GearOrigin origin)
+        => origin == GearOrigin.Sentry ? SentryGlyph
+            : origin == GearOrigin.Mine ? MineGlyph
+            : origin == GearOrigin.Explosion ? ExplosionGlyph : null;
+
+    internal static uint GlyphTone(GearOrigin origin)
+        => origin == GearOrigin.Sentry ? 0xBFDCE8FFu
+            : origin == GearOrigin.Mine ? 0xF2B25CFFu
+            : origin == GearOrigin.Explosion ? 0xF07A4AFFu : 0u;
+
+    // Fallback labels only apply when the kill carried no real gear name; generic explosion is
+    // explicitly labelled as an explosion, never as a mine.
+    internal static string FallbackLabel(GearOrigin origin, bool zh)
+        => origin == GearOrigin.Sentry ? (zh ? "炮台" : "SENTRY")
+            : origin == GearOrigin.Mine ? (zh ? "绊雷" : "MINE")
+            : origin == GearOrigin.Explosion ? (zh ? "爆炸" : "EXPLOSION") : null;
 }

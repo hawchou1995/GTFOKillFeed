@@ -682,7 +682,9 @@ internal static class HostKillAttributionTests
                 && string.IsNullOrEmpty(expiredGear.Name) && expiredGear.GearChecksum == 0u && expiredGear.IconKey == null,
                 "1.2.61: an observed weapon older than 750 ms is not reused for the host-confirmed card");
 
-            // Other causes never cross-use the observed bullet gear.
+            // Other causes never cross-use the observed bullet gear. 1.2.63: a broad cause=3 kill
+            // now carries only the generic Explosion fallback (no name, checksum or icon key) so the
+            // card is not blank, while cause=4 stays Unknown.
             for (int ci = 0; ci < 2; ci++)
             {
                 byte cause = (byte)(ci == 0 ? 3 : 4);
@@ -692,9 +694,10 @@ internal static class HostKillAttributionTests
                 otherCause.ObserveClientHit(32785L, 32785L, 32785, 1000, 3.96f, 4.01f, new object(), primary);
                 object causeVerdict = doAccept(new[] { causeAttr, ev(1265L, 1L, 32785, Local, 20f, cause, false, (sbyte)0, true) });
                 GearCredit causeGear = cardGear(causeVerdict);
-                assert(counted(causeVerdict) && causeGear.Origin == GearOrigin.Unknown && string.IsNullOrEmpty(causeGear.Name)
+                GearOrigin expectedOrigin = cause == 3 ? GearOrigin.Explosion : GearOrigin.Unknown;
+                assert(counted(causeVerdict) && causeGear.Origin == expectedOrigin && string.IsNullOrEmpty(causeGear.Name)
                     && causeGear.GearChecksum == 0u && causeGear.IconKey == null,
-                    "1.2.61: host cause=" + cause + " never reuses the observed bullet weapon");
+                    "1.2.61: host cause=" + cause + " never reuses the observed bullet weapon (cause=3 carries only the generic Explosion fallback)");
             }
 
             // Teammate attribution never carries or credits the local observed gear.

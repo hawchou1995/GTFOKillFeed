@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,8 +35,18 @@ def ensure_inspect():
 
 def dump(dll, out):
     ensure_inspect()
-    subprocess.run([DOTNET, INSPECT, dll, out], check=True, capture_output=True)
+    out_dir = os.path.dirname(os.path.abspath(out))
+    core = os.path.join(os.environ.get("GTFO_DIR", ""), "BepInEx", "core", "BepInEx.Core.dll")
+    if os.path.isfile(core):
+        shutil.copyfile(core, os.path.join(out_dir, "BepInEx.Core.dll"))
+    subprocess.run([DOTNET, INSPECT, dll, out], check=True, capture_output=True, cwd=out_dir)
     return vb.load_dump(out)
+
+
+def expected_dependencies():
+    with open(os.path.join(ROOT, "tools", "release_dependency_floor.json"), encoding="utf-8") as handle:
+        floor = json.load(handle)["dependencies"]
+    return [pkg + "-" + ver for pkg, ver in floor.items()]
 
 
 def main(argv):
@@ -43,6 +54,7 @@ def main(argv):
     ap.add_argument("--zip", required=True)
     ap.add_argument("--baseline", required=True)
     ap.add_argument("--dll", required=True)
+    ap.add_argument("--version", default=None)
     args = ap.parse_args(argv)
     failures = []
 
@@ -50,6 +62,11 @@ def main(argv):
         print(("  OK   " if ok else "  FAIL ") + name + " " + str(detail))
         if not ok:
             failures.append(name + ": " + str(detail))
+
+    with open(os.path.join(ROOT, "manifest.json"), encoding="utf-8") as handle:
+        expected_version = args.version or json.load(handle)["version_number"]
+    expected_assembly = expected_version + ".0"
+    expected_deps = expected_dependencies()
 
     with zipfile.ZipFile(args.zip) as zf:
         names = zf.namelist()
@@ -59,16 +76,24 @@ def main(argv):
             check("layout.forbidden:" + name, not any(x in name for x in FORBIDDEN), name)
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         check("manifest.name", manifest.get("name") == "KillFeed", manifest.get("name"))
-        check("manifest.version", manifest.get("version_number") == "1.2.17", manifest.get("version_number"))
-        check("manifest.deps", manifest.get("dependencies") == ["BepInEx-BepInExPack_GTFO-3.2.3", "randomuserhi-DamageSync-0.0.7"], manifest.get("dependencies"))
+        check("manifest.version", manifest.get("version_number") == expected_version, manifest.get("version_number"))
+        check("manifest.deps", manifest.get("dependencies") == expected_deps, manifest.get("dependencies"))
         for rel in ("manifest.json", "README.md", "CHANGELOG.md"):
             try:
                 check_no_local_paths(zf.read(rel).decode("utf-8"), rel)
                 check("paths:" + rel, True)
             except SystemExit as e:
                 check("paths:" + rel, False, str(e))
-        check("docs.version.readme", "1.2.17" in zf.read("README.md").decode("utf-8"))
-        check("docs.version.changelog", "1.2.17" in zf.read("CHANGELOG.md").decode("utf-8"))
+        readme = zf.read("README.md").decode("utf-8")
+        changelog = zf.read("CHANGELOG.md").decode("utf-8")
+        check("docs.version.readme", ("# KillFeed " + expected_version) in readme)
+        check("docs.version.changelog", ("## " + expected_version) in changelog)
+        if os.path.exists(os.path.join(ROOT, "Thunderstore", "README.md")):
+            check("docs.thunderstore.readme-parity",
+                  readme == open(os.path.join(ROOT, "Thunderstore", "README.md"), encoding="utf-8").read())
+        if os.path.exists(os.path.join(ROOT, "Thunderstore", "CHANGELOG.md")):
+            check("docs.thunderstore.changelog-parity",
+                  changelog == open(os.path.join(ROOT, "Thunderstore", "CHANGELOG.md"), encoding="utf-8").read())
         for name, expected in EXPECTED_ASSETS.items():
             rel = "BepInEx/plugins/GTFOKillFeed/Assets/icons/" + name
             check("asset:" + name, sha(zf.read(rel)) == expected, sha(zf.read(rel)))
@@ -85,10 +110,20 @@ def main(argv):
               " | ".join("%s:%s" % (r["signature"], r["path"]) for r in records) if records else "no CodeView (RSDS/NB10) record")
         check("dll.matches.built", sha(package_dll) == sha(open(args.dll, "rb").read()))
         tmp = tempfile.mkdtemp(prefix="kf-pkg-", dir=os.environ.get("PI_SCRATCH_DIR", None))
+        package_dll_path = os.path.join(tmp, "GTFOKillFeed.package.dll")
+        with open(package_dll_path, "wb") as handle:
+            handle.write(package_dll)
         base = dump(args.baseline, os.path.join(tmp, "base.jsonl"))
-        final = dump(args.dll, os.path.join(tmp, "final.jsonl"))
-        check("assembly.version", final["asm"]["version"] == "1.2.17.0", final["asm"]["version"])
+        final = dump(package_dll_path, os.path.join(tmp, "final.jsonl"))
+        check("assembly.version", final["asm"]["version"] == expected_assembly, final["asm"]["version"])
         check("assembly.name", final["asm"]["name"] == "GTFOKillFeed", final["asm"]["name"])
+        plugin_attrs = [attr for (owner, attr) in final["typeattrs"] if owner == "HawChow.GTFOKillFeed.Plugin"]
+        bep_plugin = "BepInEx.BepInPlugin(str:HawChow.GTFOKillFeed,str:KillFeed,str:" + expected_version + ")"
+        bep_dep = "BepInEx.BepInDependency(str:HawChow.HawCore,2)"
+        check("assembly.bepinplugin", bep_plugin in plugin_attrs, plugin_attrs)
+        check("assembly.bepindependency.soft", bep_dep in plugin_attrs, plugin_attrs)
+        check("assembly.fileversion",
+              ("System.Reflection.AssemblyFileVersionAttribute(str:" + expected_assembly + ")") in final["asmattrs"])
         check("resources.count", len(final["res"]) == 27, len(final["res"]))
         check("resources.identical", base["res"] == final["res"], "27 resources")
         check("refs.identical", base["refs"] == final["refs"], len(final["refs"]))
@@ -96,8 +131,8 @@ def main(argv):
     if failures:
         print("SUMMARY: FAIL (%d)" % len(failures))
         return 1
-    print("SUMMARY: PASS (17 package entries, 12 PNG + OFL byte-identical, 27 embedded resources, 1.2.17, "
-          "no local path or CodeView PDB path in any text/binary entry)")
+    print("SUMMARY: PASS (17 package entries, 12 PNG + OFL byte-identical, 27 embedded resources, %s, "
+          "no local path or CodeView PDB path in any text/binary entry)" % expected_version)
     return 0
 
 

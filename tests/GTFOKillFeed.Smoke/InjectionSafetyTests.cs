@@ -98,8 +98,8 @@ internal static class InjectionSafetyTests
             && load.Contains("KillTracker.Reset(\"plugin-load\");") && load.Contains("EnemyNames.Initialize();"),
             "inject 1.2.60: Harmony PatchAll, cards/score/counter/enemy-bar HUD, diagnostics and HawCore network links still run regardless of HitMarkerHud");
         string failBlock = Slice(load, "if (!hitMarkerAttached)", "var harmony = new Harmony(PluginInfo.Guid);");
-        check(reader.GetAssemblyDefinition().Version.ToString() == "1.2.61.0",
-            "inject 1.2.60: compiled GTFOKillFeed.dll is version 1.2.61.0");
+        check(reader.GetAssemblyDefinition().Version.ToString() == "1.2.63.0",
+            "inject 1.2.63: compiled GTFOKillFeed.dll is version 1.2.63.0");
         check(failBlock.Length > 0 && !failBlock.Contains("return;") && !failBlock.Contains("throw"),
             "inject 1.2.60: the HitMarkerHud failure path only logs and falls back, it never aborts Load");
     }

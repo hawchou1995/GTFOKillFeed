@@ -174,16 +174,33 @@ internal sealed class HostKillAttribution
         long now = _now != null ? _now() : Environment.TickCount64;
         if (!_counters.SettleHostKill(tier, agentKey, e.GlobalId, now, out KillEvidence replaced, out GearCredit settledGear))
             return new HostKillVerdict(HostKillOutcome.DuplicateExact, tier, null, false);
+        GearCredit cardGear = HostCardGear(e.Cause, settledGear);
+        if (cardGear.Origin == GearOrigin.Unknown) cardGear = HostToolCardGear(e.Cause, agentKey, e.GlobalId, now);
         return new HostKillVerdict(replaced != null ? HostKillOutcome.ReplacedEstimate : HostKillOutcome.LocalExact,
-            tier, replaced, true, HostCardGear(e.Cause, settledGear));
+            tier, replaced, true, cardGear);
     }
 
     // 1.2.56: the host event names only the damage cause (1 bullet, 6 sentry). A mismatched weapon origin
-    // or any other cause never borrows gear identity.
+    // or any other cause never borrows gear identity. 1.2.62: explosion (3) belongs to mine gear only.
     private static GearCredit HostCardGear(byte cause, GearCredit gear)
     {
         if (cause == 1) return gear.Origin == GearOrigin.Primary || gear.Origin == GearOrigin.Special ? gear : default;
+        if (cause == 3) return gear.Origin == GearOrigin.Mine ? gear : default;
         if (cause == 6) return gear.Origin == GearOrigin.Sentry ? gear : default;
+        return default;
+    }
+
+    // 1.2.63: fallback only when the settled gear did not already match the cause. Sentry (6) uses
+    // this player's unique observed own-sentry gear; explosion (3) uses only gear recorded for this
+    // same enemy life's matched explosion event. Every other cause and identity stays Unknown.
+    private static GearCredit HostToolCardGear(byte cause, long agentKey, ushort globalId, long now)
+    {
+        if (cause == 6) return HostToolGear.ResolveSentry();
+        if (cause == 3)
+        {
+            GearCredit mine = HostToolGear.TakeEnemyExplosion(agentKey, globalId, now);
+            return mine.Origin == GearOrigin.Mine ? mine : new GearCredit(GearOrigin.Explosion);
+        }
         return default;
     }
 
@@ -192,5 +209,176 @@ internal sealed class HostKillAttribution
         var bounds = KillPolicy.ResolveTierBoundaries(KillDefaults.MinorHealthThreshold,
             KillPolicy.DefaultHeavyHealthThreshold);
         return KillPolicy.ClassifyTier(maxHealth, bounds);
+    }
+}
+
+// 1.2.63: only gear identities this client observed on its own owner-local tool events. Sentry
+// gear comes from the actual firing sentry core; mine gear comes from the actual detonated mine
+// instance and only reaches a cause=3 kill through that same enemy life's explosion event with a
+// matching nonzero gearCategoryId. Held weapon/backpack slots, damage values, timing proximity,
+// zero checksums and conflicting identities never supply an icon.
+internal static class HostToolGear
+{
+    private const int MaxMines = 8, MaxEnemyExplosions = 64;
+    private static readonly object Gate = new object();
+    private static bool _sentrySeen, _sentryAmbiguous;
+    private static uint _sentryChecksum;
+    private static GearCredit _sentry;
+    private static readonly uint[] _mineCategory = new uint[MaxMines];
+    private static readonly uint[] _mineChecksum = new uint[MaxMines];
+    private static readonly GearCredit[] _mineCredit = new GearCredit[MaxMines];
+    private static int _mineCount;
+    private static bool _mineOverflow;
+    private struct EnemyExplosion { internal long AgentKey; internal ushort GlobalId; internal GearCredit Credit; internal long At; }
+    private static readonly EnemyExplosion[] _enemyExplosions = new EnemyExplosion[MaxEnemyExplosions];
+    private static int _enemyNext;
+
+    internal static void Reset()
+    {
+        lock (Gate)
+        {
+            _sentrySeen = false; _sentryAmbiguous = false; _sentryChecksum = 0u; _sentry = default;
+            Array.Clear(_mineCategory, 0, _mineCategory.Length);
+            Array.Clear(_mineChecksum, 0, _mineChecksum.Length);
+            Array.Clear(_mineCredit, 0, _mineCredit.Length);
+            _mineCount = 0; _mineOverflow = false;
+            Array.Clear(_enemyExplosions, 0, _enemyExplosions.Length);
+            _enemyNext = 0;
+        }
+    }
+
+    private static bool Usable(GearOrigin origin, GearCredit credit)
+        => credit.Origin == origin && (credit.GearChecksum == 0u || !string.IsNullOrEmpty(credit.IconKey));
+
+    internal static void ObserveSentry(GearCredit credit)
+    {
+        if (!Usable(GearOrigin.Sentry, credit)) return;
+        lock (Gate)
+        {
+            if (!_sentrySeen) { _sentrySeen = true; _sentryChecksum = credit.GearChecksum; _sentry = credit; return; }
+            if (credit.GearChecksum == 0u) { if (_sentryChecksum == 0u) _sentry = credit; return; }
+            if (_sentryChecksum == 0u) { _sentryChecksum = credit.GearChecksum; _sentry = credit; return; }
+            if (credit.GearChecksum == _sentryChecksum) _sentry = credit;
+            else _sentryAmbiguous = true;
+        }
+    }
+
+    // 1.2.63 review: the sentry fire hot path asks first; an already recorded piece needs no new
+    // icon request or disk probe for every bullet.
+    internal static bool SentryKnown(uint checksum)
+    {
+        lock (Gate)
+            return _sentrySeen && (_sentryAmbiguous || checksum == _sentryChecksum);
+    }
+
+    internal static void ObserveMine(uint category, GearCredit credit)
+    {
+        if (category == 0u || !Usable(GearOrigin.Mine, credit)) return;
+        lock (Gate)
+        {
+            for (int i = 0; i < _mineCount; i++)
+            {
+                if (_mineCategory[i] != category) continue;
+                if (_mineChecksum[i] == credit.GearChecksum) { _mineCredit[i] = credit; return; }
+                if (_mineChecksum[i] == 0u && credit.GearChecksum != 0u)
+                {
+                    _mineChecksum[i] = credit.GearChecksum; _mineCredit[i] = credit; return;
+                }
+                if (_mineChecksum[i] != 0u && credit.GearChecksum == 0u) return;
+            }
+            if (_mineCount >= MaxMines) { _mineOverflow = true; return; }
+            _mineCategory[_mineCount] = category;
+            _mineChecksum[_mineCount] = credit.GearChecksum;
+            _mineCredit[_mineCount] = credit;
+            _mineCount++;
+        }
+    }
+
+    internal static GearCredit ResolveTool(GearOrigin origin, uint category)
+    {
+        lock (Gate)
+        {
+            if (origin == GearOrigin.Sentry)
+                return _sentrySeen && !_sentryAmbiguous ? _sentry : new GearCredit(GearOrigin.Sentry);
+            if (origin != GearOrigin.Mine || category == 0u || _mineOverflow) return default;
+            GearCredit match = default;
+            bool several = false;
+            for (int i = 0; i < _mineCount; i++)
+            {
+                if (_mineCategory[i] != category) continue;
+                if (match.Origin == GearOrigin.Mine && match.GearChecksum != 0u && _mineChecksum[i] != 0u
+                    && match.GearChecksum != _mineChecksum[i]) several = true;
+                if (match.Origin != GearOrigin.Mine || match.GearChecksum == 0u) match = _mineCredit[i];
+            }
+            if (several) return new GearCredit(GearOrigin.Mine);
+            return match;
+        }
+    }
+
+    internal static GearCredit ResolveSentry() => ResolveTool(GearOrigin.Sentry, 0u);
+    internal static GearCredit ResolveMine(uint category) => ResolveTool(GearOrigin.Mine, category);
+
+    internal static bool NoteEnemyExplosion(long agentKey, ushort globalId, uint category, GearCredit credit, long now)
+        => NoteEnemyExplosion(agentKey, globalId, category, credit, now, true);
+
+    // 1.2.63 review: only a proven local mine scope may record mine evidence for this enemy life.
+    // A source-less same-category explosion conflicts with earlier evidence and clears it, so the
+    // host-confirmed cause=3 card stays on the generic Explosion fallback.
+    internal static bool NoteEnemyExplosion(long agentKey, ushort globalId, uint category, GearCredit credit, long now, bool localMineScope)
+    {
+        if (!localMineScope) { ClearEnemyExplosion(agentKey, globalId); return false; }
+        if (agentKey == 0 || globalId == 0 || category == 0u || credit.Origin != GearOrigin.Mine) return false;
+        lock (Gate)
+        {
+            GearCredit mine = ResolveTool(GearOrigin.Mine, category);
+            if (mine.Origin != GearOrigin.Mine) return false;
+            for (int i = 0; i < _enemyExplosions.Length; i++)
+            {
+                if (_enemyExplosions[i].AgentKey != agentKey || _enemyExplosions[i].GlobalId != globalId) continue;
+                _enemyExplosions[i].Credit = mine; _enemyExplosions[i].At = now;
+                return true;
+            }
+            int slot = _enemyNext;
+            _enemyNext = (_enemyNext + 1) % _enemyExplosions.Length;
+            _enemyExplosions[slot] = new EnemyExplosion { AgentKey = agentKey, GlobalId = globalId, Credit = mine, At = now };
+            return true;
+        }
+    }
+
+    internal static void ClearEnemyExplosion(long agentKey, ushort globalId)
+    {
+        if (agentKey == 0 || globalId == 0) return;
+        lock (Gate)
+        {
+            for (int i = 0; i < _enemyExplosions.Length; i++)
+                if (_enemyExplosions[i].AgentKey == agentKey && _enemyExplosions[i].GlobalId == globalId)
+                    _enemyExplosions[i] = default;
+        }
+    }
+
+    internal static GearCredit TakeEnemyExplosion(long agentKey, ushort globalId, long now)
+    {
+        if (agentKey == 0 || globalId == 0) return default;
+        lock (Gate)
+        {
+            for (int i = 0; i < _enemyExplosions.Length; i++)
+            {
+                if (_enemyExplosions[i].AgentKey != agentKey || _enemyExplosions[i].GlobalId != globalId) continue;
+                EnemyExplosion entry = _enemyExplosions[i];
+                _enemyExplosions[i] = default;
+                return entry.At <= now && now - entry.At <= KillCounterTotals.ClientWindowMs ? entry.Credit : default;
+            }
+            return default;
+        }
+    }
+
+    internal static void ForgetEnemy(long agentKey)
+    {
+        if (agentKey == 0) return;
+        lock (Gate)
+        {
+            for (int i = 0; i < _enemyExplosions.Length; i++)
+                if (_enemyExplosions[i].AgentKey == agentKey) _enemyExplosions[i] = default;
+        }
     }
 }

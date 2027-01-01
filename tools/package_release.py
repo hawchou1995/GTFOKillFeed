@@ -59,17 +59,24 @@ def main(argv):
     args = ap.parse_args(argv)
     manifest = json.loads(read_text("manifest.json"))
     version = manifest["version_number"]
-    if version != "1.2.17":
-        raise SystemExit("unexpected manifest version: " + version)
+    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise SystemExit("unexpected manifest version: " + str(version))
     if manifest.get("name") != "KillFeed":
         raise SystemExit("unexpected package name")
     plugin_info = read_text("src/HawChow.GTFOKillFeed/PluginInfo.cs")
     m = re.search(r'Version\s*=\s*"([^"]+)"', plugin_info)
     if not m or m.group(1) != version:
         raise SystemExit("PluginInfo version mismatch")
-    asm = read_text("src/Properties/AssemblyInfo.cs")
-    if ('AssemblyVersion("' + version + '.0")') not in asm or ('AssemblyFileVersion("' + version + '.0")') not in asm:
-        raise SystemExit("AssemblyInfo version mismatch")
+    if ('AssemblyVersion(HawChow.GTFOKillFeed.PluginInfo.Version + ".0")') not in plugin_info \
+            or ('AssemblyFileVersion(HawChow.GTFOKillFeed.PluginInfo.Version + ".0")') not in plugin_info:
+        raise SystemExit("PluginInfo assembly version mismatch")
+    csproj = read_text("src/GTFOKillFeed.csproj")
+    if ("<Version>" + version + "</Version>") not in csproj:
+        raise SystemExit("csproj version mismatch")
+    if not any(line.strip() == "# KillFeed " + version for line in read_text("README.md").splitlines()):
+        raise SystemExit("README version heading mismatch")
+    if ("## " + version) not in read_text("CHANGELOG.md"):
+        raise SystemExit("CHANGELOG version heading mismatch")
 
     if not os.path.isfile(args.dll):
         raise SystemExit("missing built DLL: " + args.dll)

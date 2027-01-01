@@ -239,7 +239,7 @@ internal sealed class KillLedger
         => identity != 0 && identity != activeRootPointer;
 }
 
-internal enum GearOrigin { Unknown, Primary, Special, Melee, Sentry, Mine, Tool, Fire, Push }
+internal enum GearOrigin { Unknown, Primary, Special, Melee, Sentry, Mine, Tool, Fire, Push, Explosion }
 
 internal readonly struct GearCredit
 {
